@@ -421,6 +421,26 @@ function ZCodeLogo({ className }: { className: string }) {
   );
 }
 
+// Minimal placeholder until codefree-o ships an official mark; currentColor
+// keeps it legible in both themes. Swap for a real asset when one exists,
+// following the DimLogo <img> pattern.
+function CodefreeoLogo({ className }: { className: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M4 17l6-5-6-5" />
+      <path d="M12 19h8" />
+    </svg>
+  );
+}
+
 export function ProviderLogo({
   provider,
   className = "h-4 w-4",
@@ -441,6 +461,8 @@ export function ProviderLogo({
       return <DevecoLogo className={className} />;
     case "codearts":
       return <CodeArtsLogo className={className} />;
+    case "codefreeo":
+      return <CodefreeoLogo className={className} />;
     case "openclaw":
       return <OpenClawLogo className={className} />;
     case "hermes":

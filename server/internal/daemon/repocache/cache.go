@@ -76,6 +76,7 @@ var agentGitExcludePatterns = []string{
 	".claude",
 	".opencode",
 	".codeartsdoer",
+	".codefree-o",
 	".deveco",
 	"CODEBUDDY.md",
 	".codebuddy",

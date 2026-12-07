@@ -13,7 +13,15 @@ import (
 // TUI even when its `models` command is blocked by the Huawei Cloud login
 // preflight, so they are the daemon's non-network discovery fallback.
 func loadCodeArtsConfiguredModels(home string) ([]agent.Model, error) {
-	raw, err := os.ReadFile(codeArtsUserConfigPath(home))
+	return loadConfiguredModelsFromUserConfig(codeArtsUserConfigPath(home))
+}
+
+// loadConfiguredModelsFromUserConfig parses the OpenCode-compatible
+// `provider` block of a user config file into a model catalog. Shared by
+// CodeArts and codefree-o, whose configs carry the same schema at different
+// paths.
+func loadConfiguredModelsFromUserConfig(path string) ([]agent.Model, error) {
+	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return []agent.Model{}, nil
 	}

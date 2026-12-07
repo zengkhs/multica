@@ -4964,16 +4964,22 @@ func (d *Daemon) handleModelList(ctx context.Context, rt Runtime, requestID stri
 		d.logger.Warn("model discovery incomplete; reporting the catalog as non-authoritative",
 			"runtime_id", rt.ID, "provider", rt.Provider, "path", execPath, "count", len(models))
 	}
-	if rt.Provider == "codearts" && len(models) == 0 {
+	if (rt.Provider == "codearts" || rt.Provider == "codefreeo") && len(models) == 0 {
+		// Both CLIs store OpenCode-compatible custom providers in their user
+		// config; only the file location differs.
 		if home, homeErr := os.UserHomeDir(); homeErr == nil {
-			configuredModels, configErr := loadCodeArtsConfiguredModels(home)
+			configPath := codeArtsUserConfigPath(home)
+			if rt.Provider == "codefreeo" {
+				configPath = codefreeoUserConfigPath(home)
+			}
+			configuredModels, configErr := loadConfiguredModelsFromUserConfig(configPath)
 			if configErr != nil {
-				d.logger.Warn("CodeArts custom model discovery failed",
-					"runtime_id", rt.ID, "path", codeArtsUserConfigPath(home), "error", configErr)
+				d.logger.Warn("custom model discovery failed",
+					"runtime_id", rt.ID, "provider", rt.Provider, "path", configPath, "error", configErr)
 			} else if len(configuredModels) > 0 {
 				models = configuredModels
-				d.logger.Info("CodeArts model discovery used user-configured providers",
-					"runtime_id", rt.ID, "path", codeArtsUserConfigPath(home), "count", len(models))
+				d.logger.Info("model discovery used user-configured providers",
+					"runtime_id", rt.ID, "provider", rt.Provider, "path", configPath, "count", len(models))
 			}
 		}
 	}
@@ -9571,7 +9577,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	model, thinkingLevel, serviceTier = selection.Model, selection.ThinkingLevel, selection.ServiceTier
 
 	var idleWatchdogTimeout time.Duration
-	if provider == "opencode" || provider == "codearts" {
+	// Resolve through the runtime registry so a built-in identity on these
+	// families (codefreeo on codearts) gets the same idle watchdog as the
+	// family itself.
+	if family, ok := agent.RuntimeProtocolFamily(provider); ok && (family == "opencode" || family == "codearts") {
 		idleWatchdogTimeout = d.cfg.OpenCodeIdleWatchdog
 	}
 	execOpts := agent.ExecOptions{

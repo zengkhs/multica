@@ -515,7 +515,15 @@ var resumeRejectionUndetectable = map[string]bool{
 // cannot tell a refused resume from any other startup failure. Callers use it
 // to read a false Result.ResumeRejected correctly: "could not tell" for these,
 // "checked, not a rejection" for everything else.
+//
+// Built-in runtime identities inherit their protocol family's verdict: the
+// capability is a property of the backend speaking the stream (codefreeo
+// dispatches through the codearts backend), so a new fork must not silently
+// fail open just because its own id is absent from the map.
 func ResumeRejectionUndetectable(agentType string) bool {
+	if family, ok := RuntimeProtocolFamily(agentType); ok {
+		agentType = family
+	}
 	return resumeRejectionUndetectable[agentType]
 }
 

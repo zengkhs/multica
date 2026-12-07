@@ -50,6 +50,13 @@ var codeartsBlockedArgs = map[string]blockedArgMode{
 // changes to the OpenCode backend cannot silently change CodeArts execution.
 type codeartsBackend struct {
 	cfg Config
+	// Per-runtime overrides applied by applyBuiltinRuntimeOverrides when a
+	// built-in runtime identity (e.g. codefreeo) dispatches through this
+	// family backend. Zero values preserve the CodeArts family behaviour.
+	defaultExecutable string
+	providerLabel     string
+	buildEnv          func(extra map[string]string) []string
+	resolveNative     func(shimPath string, statFn func(string) (os.FileInfo, error)) string
 }
 
 func newCodeArtsBackend(cfg Config) (Backend, error) {
@@ -59,18 +66,51 @@ func newCodeArtsBackend(cfg Config) (Backend, error) {
 	return &codeartsBackend{cfg: cfg}, nil
 }
 
+// executableName is the bare CLI name Execute falls back to when
+// cfg.ExecutablePath is empty — "codearts" for the family, the descriptor's
+// DefaultExecutable for a built-in runtime identity.
+func (b *codeartsBackend) executableName() string {
+	if b.defaultExecutable != "" {
+		return b.defaultExecutable
+	}
+	return "codearts"
+}
+
+// label names the runtime in user-visible log and error messages so a
+// codefree-o failure never reads as a CodeArts failure.
+func (b *codeartsBackend) label() string {
+	if b.providerLabel != "" {
+		return b.providerLabel
+	}
+	return "codearts"
+}
+
+func (b *codeartsBackend) launcherEnv(extra map[string]string) []string {
+	if b.buildEnv != nil {
+		return b.buildEnv(extra)
+	}
+	return buildCodeArtsEnv(extra)
+}
+
+func (b *codeartsBackend) nativeFromShim(shimPath string, statFn func(string) (os.FileInfo, error)) string {
+	if b.resolveNative != nil {
+		return b.resolveNative(shimPath, statFn)
+	}
+	return resolveCodeArtsNativeFromShim(shimPath, statFn)
+}
+
 func (b *codeartsBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
-		execPath = "codearts"
+		execPath = b.executableName()
 	}
 	resolved, err := exec.LookPath(execPath)
 	if err != nil {
-		return nil, fmt.Errorf("codearts executable not found at %q: %w", execPath, err)
+		return nil, fmt.Errorf("%s executable not found at %q: %w", b.label(), execPath, err)
 	}
 	if runtime.GOOS == "windows" {
-		if native := resolveCodeArtsNativeFromShim(resolved, os.Stat); native != "" {
-			b.cfg.Logger.Info("codearts resolved to native binary to avoid .cmd shim argv truncation", "shim", resolved, "native", native)
+		if native := b.nativeFromShim(resolved, os.Stat); native != "" {
+			b.cfg.Logger.Info(b.label()+" resolved to native binary to avoid .cmd shim argv truncation", "shim", resolved, "native", native)
 			resolved = native
 		}
 	}
@@ -86,13 +126,13 @@ func (b *codeartsBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		args = append(args, "--model", opts.Model)
 	}
 	if opts.ThinkingLevel != "" {
-		b.cfg.Logger.Warn("codearts does not support thinking-level overrides; ignoring", "thinkingLevel", opts.ThinkingLevel)
+		b.cfg.Logger.Warn(b.label()+" does not support thinking-level overrides; ignoring", "thinkingLevel", opts.ThinkingLevel)
 	}
 	// CodeArts's `run` subcommand has no --prompt flag. The runtime brief reaches
 	// the agent through the per-task AGENTS.md the daemon writes into the
 	// workdir, and the task prompt is delivered on stdin below.
 	if opts.MaxTurns > 0 {
-		b.cfg.Logger.Warn("codearts does not support --max-turns; ignoring", "maxTurns", opts.MaxTurns)
+		b.cfg.Logger.Warn(b.label()+" does not support --max-turns; ignoring", "maxTurns", opts.MaxTurns)
 	}
 	if opts.ResumeSessionID != "" {
 		args = append(args, "--session", opts.ResumeSessionID)
@@ -131,7 +171,7 @@ func (b *codeartsBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		cmd.Dir = opts.Cwd
 	}
 
-	env := buildCodeArtsEnv(b.cfg.Env)
+	env := b.launcherEnv(b.cfg.Env)
 	// Override PWD as well as cmd.Dir because the underlying CodeArts engine
 	// consults it while resolving project configuration and skills.
 	if opts.Cwd != "" {
@@ -171,15 +211,15 @@ func (b *codeartsBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	}
 	var closeStdinOnce sync.Once
 	closeStdin := func() { closeStdinOnce.Do(func() { _ = stdin.Close() }) }
-	cmd.Stderr = newLogWriter(b.cfg.Logger, "[codearts:stderr] ")
+	cmd.Stderr = newLogWriter(b.cfg.Logger, "["+b.label()+":stderr] ")
 
 	if err := startOwnedProcessTree(cmd, b.cfg.Logger); err != nil {
 		closeStdin()
 		cancel()
-		return nil, fmt.Errorf("start codearts: %w", err)
+		return nil, fmt.Errorf("start %s: %w", b.label(), err)
 	}
 
-	b.cfg.Logger.Info("codearts started", "pid", cmd.Process.Pid, "cwd", opts.Cwd, "model", opts.Model)
+	b.cfg.Logger.Info(b.label()+" started", "pid", cmd.Process.Pid, "cwd", opts.Cwd, "model", opts.Model)
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
@@ -251,18 +291,18 @@ func (b *codeartsBackend) Execute(ctx context.Context, prompt string, opts ExecO
 
 		if runCtx.Err() == context.DeadlineExceeded {
 			scanResult.status = "timeout"
-			scanResult.errMsg = fmt.Sprintf("codearts timed out after %s", timeout)
+			scanResult.errMsg = fmt.Sprintf("%s timed out after %s", b.label(), timeout)
 		} else if runCtx.Err() == context.Canceled {
 			scanResult.status = "aborted"
 			scanResult.errMsg = "execution cancelled"
 		} else if exitErr != nil && scanResult.status == "completed" {
 			scanResult.status = "failed"
-			scanResult.errMsg = fmt.Sprintf("codearts exited with error: %v", exitErr)
+			scanResult.errMsg = fmt.Sprintf("%s exited with error: %v", b.label(), exitErr)
 		} else if exitErr != nil && scanResult.noTerminalSignal {
 			// Status is already "failed" from the terminal-signal guard; append
 			// the process exit detail so a mid-step crash still surfaces the
 			// signal / exit code that killed it.
-			scanResult.errMsg = fmt.Sprintf("%s; codearts exited with error: %v", scanResult.errMsg, exitErr)
+			scanResult.errMsg = fmt.Sprintf("%s; %s exited with error: %v", scanResult.errMsg, b.label(), exitErr)
 		} else if writeErr != nil && !scanResult.sawTerminalSignal {
 			// A failed prompt write is only benign once the run is PROVEN to have
 			// finished: CodeArts reads stdin to EOF before it does any work, so a
@@ -277,14 +317,14 @@ func (b *codeartsBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			// off as a clean success, so key on sawTerminalSignal instead.
 			// Append rather than overwrite so the stream's own diagnosis survives.
 			if scanResult.errMsg == "" {
-				scanResult.errMsg = fmt.Sprintf("codearts prompt write failed: %v", writeErr)
+				scanResult.errMsg = fmt.Sprintf("%s prompt write failed: %v", b.label(), writeErr)
 			} else {
-				scanResult.errMsg = fmt.Sprintf("%s; codearts prompt write failed: %v", scanResult.errMsg, writeErr)
+				scanResult.errMsg = fmt.Sprintf("%s; %s prompt write failed: %v", scanResult.errMsg, b.label(), writeErr)
 			}
 			scanResult.status = "failed"
 		}
 
-		b.cfg.Logger.Info("codearts finished", "pid", cmd.Process.Pid, "status", scanResult.status, "duration", duration.Round(time.Millisecond).String())
+		b.cfg.Logger.Info(b.label()+" finished", "pid", cmd.Process.Pid, "status", scanResult.status, "duration", duration.Round(time.Millisecond).String())
 
 		// Build usage map. CodeArts doesn't report model per-step, so we
 		// attribute all usage to the configured model (or "unknown").
@@ -455,7 +495,7 @@ func (b *codeartsBackend) processEvents(r io.Reader, ch chan<- Message) codeArts
 
 	// Check for scanner errors (e.g. broken pipe, read errors).
 	if scanErr := scanner.Err(); scanErr != nil {
-		b.cfg.Logger.Warn("codearts stdout scanner error", "error", scanErr)
+		b.cfg.Logger.Warn(b.label()+" stdout scanner error", "error", scanErr)
 		if finalStatus == "completed" {
 			finalStatus = "failed"
 			finalError = fmt.Sprintf("stdout read error: %v", scanErr)
@@ -471,7 +511,7 @@ func (b *codeartsBackend) processEvents(r io.Reader, ch chan<- Message) codeArts
 	noTerminalSignal := false
 	if finalStatus == "completed" && parsedEvents == 0 {
 		finalStatus = "failed"
-		finalError = "codearts returned no parseable JSON events"
+		finalError = b.label() + " returned no parseable JSON events"
 		if detail := sanitizeCLIOutput(unparsedOutput.String()); detail != "" {
 			finalError += ": " + detail
 		}
@@ -481,15 +521,15 @@ func (b *codeartsBackend) processEvents(r io.Reader, ch chan<- Message) codeArts
 		switch {
 		case openStep:
 			finalStatus = "failed"
-			finalError = "codearts stream ended without a terminal signal (step still open at EOF)"
+			finalError = b.label() + " stream ended without a terminal signal (step still open at EOF)"
 			noTerminalSignal = true
 		case awaitingContinuation:
 			finalStatus = "failed"
-			finalError = "codearts stream ended without a terminal signal (last step required a continuation that never started)"
+			finalError = b.label() + " stream ended without a terminal signal (last step required a continuation that never started)"
 			noTerminalSignal = true
 		case lastStepVoid:
 			finalStatus = "failed"
-			finalError = "codearts stream ended on an empty step (no text, no tool call, no reported usage) — the provider produced nothing"
+			finalError = b.label() + " stream ended on an empty step (no text, no tool call, no reported usage) — the provider produced nothing"
 			noTerminalSignal = true
 		}
 	}
@@ -587,10 +627,10 @@ func (b *codeartsBackend) handleErrorEvent(event codeartsEvent, ch chan<- Messag
 		errMsg = event.Error.Message()
 	}
 	if errMsg == "" {
-		errMsg = "unknown codearts error"
+		errMsg = "unknown " + b.label() + " error"
 	}
 
-	b.cfg.Logger.Warn("codearts error event", "error", errMsg)
+	b.cfg.Logger.Warn(b.label()+" error event", "error", errMsg)
 	trySend(ch, Message{Type: MessageError, Content: errMsg})
 
 	*finalStatus = "failed"
@@ -767,8 +807,35 @@ func discoverCodeArtsModels(ctx context.Context, runtimeCmd Command) ([]Model, e
 }
 
 func discoverCodeArtsModelsWithin(ctx context.Context, runtimeCmd Command, attemptTimeout time.Duration) ([]Model, error) {
+	return discoverCodeArtsModelsWithinOpts(ctx, runtimeCmd, attemptTimeout, codeArtsDiscoveryOpts{})
+}
+
+// codeArtsDiscoveryOpts carries the per-runtime launch identity for model
+// discovery. Zero values mean the CodeArts family defaults; a built-in
+// runtime identity on this family (codefreeo) passes its own command name,
+// environment, and shim resolver so discovery launches the same binary the
+// task backend would.
+type codeArtsDiscoveryOpts struct {
+	defaultCommand string
+	buildEnv       func(extra map[string]string) []string
+	resolveNative  func(shimPath string, statFn func(string) (os.FileInfo, error)) string
+}
+
+func discoverCodeArtsModelsWithinOpts(ctx context.Context, runtimeCmd Command, attemptTimeout time.Duration, opts codeArtsDiscoveryOpts) ([]Model, error) {
+	defaultCommand := opts.defaultCommand
+	if defaultCommand == "" {
+		defaultCommand = "codearts"
+	}
+	buildEnv := opts.buildEnv
+	if buildEnv == nil {
+		buildEnv = buildCodeArtsEnv
+	}
+	resolveNative := opts.resolveNative
+	if resolveNative == nil {
+		resolveNative = resolveCodeArtsNativeFromShim
+	}
 	if runtimeCmd.Path == "" {
-		runtimeCmd.Path = "codearts"
+		runtimeCmd.Path = defaultCommand
 	}
 	resolved, err := exec.LookPath(runtimeCmd.Path)
 	if err != nil {
@@ -776,7 +843,7 @@ func discoverCodeArtsModelsWithin(ctx context.Context, runtimeCmd Command, attem
 	}
 	runtimeCmd.Path = resolved
 	if runtime.GOOS == "windows" {
-		if native := resolveCodeArtsNativeFromShim(runtimeCmd.Path, os.Stat); native != "" {
+		if native := resolveNative(runtimeCmd.Path, os.Stat); native != "" {
 			runtimeCmd.Path = native
 		}
 	}
@@ -787,7 +854,7 @@ func discoverCodeArtsModelsWithin(ctx context.Context, runtimeCmd Command, attem
 		defer cancel()
 		cmd := runtimeCmd.exec(runCtx, args...)
 		hideAgentWindow(cmd)
-		cmd.Env = buildCodeArtsEnv(nil)
+		cmd.Env = buildEnv(nil)
 		out, _ := outputOwned(cmd, runtimeCmd.logger)
 		models := parseOpenCodeModels(string(out))
 		for i := range models {

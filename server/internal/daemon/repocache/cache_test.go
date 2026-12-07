@@ -1347,7 +1347,11 @@ func TestCreateWorktreeExcludesAgentSidecars(t *testing.T) {
 	if !strings.Contains(exclude, "CODEBUDDY.md\n") {
 		t.Fatalf("expected .git/info/exclude to contain CODEBUDDY.md, got:\n%s", exclude)
 	}
-	for _, pattern := range []string{".pi\n", ".omp\n"} {
+	// .codefree-o joins the list for the same reason: the built-in codefree-o
+	// runtime writes project skills to .codefree-o/skills inside the checkout
+	// (execenv.skillsDirPath resolves it from the descriptor), so it must not
+	// surface in git status either.
+	for _, pattern := range []string{".pi\n", ".omp\n", ".codefree-o\n"} {
 		if !strings.Contains(exclude, pattern) {
 			t.Fatalf("expected .git/info/exclude to contain %q, got:\n%s", pattern, exclude)
 		}

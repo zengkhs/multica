@@ -56,7 +56,7 @@ func mergeRuntimeAndAgentMcpConfig(provider, cliVersion string, agentConfig json
 	agentServers := map[string]any{}
 	if servers, ok := nestedRuntimeMcpMap(agentDocument, "mcpServers"); ok {
 		agentServers = servers
-	} else if provider == "opencode" || provider == "codearts" {
+	} else if provider == "opencode" || provider == "codearts" || provider == "codefreeo" {
 		// Older OpenCode agents may store the provider-native top-level `mcp`
 		// map. Its individual entries can still flow through the existing
 		// OpenCode adapter when placed under the canonical mcpServers envelope.
@@ -87,6 +87,27 @@ func codeArtsUserConfigPath(home string) string {
 	candidates := []string{
 		filepath.Join(configDir, "codearts_cli.json"),
 		filepath.Join(configDir, "codearts_cli.jsonc"),
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return candidates[0]
+}
+
+// codefreeoUserConfigPath returns the first codefree-o user config file
+// present. codefree-o keeps its user config under ~/.codefree-o/.config
+// (codefree.json / codefree.jsonc — the CLI's documented layout); installs
+// migrated from codefree-cli may still carry the file at the ~/.codefree-o
+// root, so those are the fallback candidates.
+func codefreeoUserConfigPath(home string) string {
+	configDir := filepath.Join(home, ".codefree-o")
+	candidates := []string{
+		filepath.Join(configDir, ".config", "codefree.json"),
+		filepath.Join(configDir, ".config", "codefree.jsonc"),
+		filepath.Join(configDir, "codefree.json"),
+		filepath.Join(configDir, "codefree.jsonc"),
 	}
 	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
@@ -273,6 +294,8 @@ func loadRuntimeMcpServerConfigs(provider, cliVersion string) (map[string]any, b
 		path, key, format = filepath.Join(home, ".claude.json"), "mcpServers", "json"
 	case "codearts":
 		path, key, format = codeArtsUserConfigPath(home), "mcp", "jsonc"
+	case "codefreeo":
+		path, key, format = codefreeoUserConfigPath(home), "mcp", "jsonc"
 	// codebuddy is deliberately absent. CodeBuddy loads its own user, project
 	// and local scopes on every launch (codebuddy.go never passes
 	// --strict-mcp-config), and a managed entry already wins a same-name
@@ -402,6 +425,8 @@ func listRuntimeLocalMcpServers(provider, cliVersion string) ([]runtimeLocalMcpS
 		path, key, source, format = filepath.Join(home, ".claude.json"), "mcpServers", "User config", "json"
 	case "codearts":
 		path, key, source, format = codeArtsUserConfigPath(home), "mcp", "User config", "jsonc"
+	case "codefreeo":
+		path, key, source, format = codefreeoUserConfigPath(home), "mcp", "User config", "jsonc"
 	case "codebuddy":
 		path, key, source, format = codebuddyUserMcpConfigPath(home), "mcpServers", "User config", "jsonc"
 	case "kimi":

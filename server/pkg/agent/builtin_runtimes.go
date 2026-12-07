@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 )
 
 // BuiltinRuntime describes a built-in runtime identity that the daemon probes
@@ -67,6 +68,22 @@ type BuiltinRuntime struct {
 	// semantically incompatible one (omp exits non-zero on `--list-models`)
 	// is worse than degrading to manual entry.
 	ModelDiscovery ModelDiscoveryFunc
+
+	// BuildEnv optionally replaces the protocol family's launcher-environment
+	// replication for families that bypass a Windows shim. The family's
+	// defaults reproduce its OWN official launcher (codearts exports
+	// SCENARIO / KERNEL_* / OPENCODE_CONFIG_FILE); a fork whose launcher
+	// exports nothing — codefree-o's npm shim execs the native binary
+	// directly — must not inherit them. When nil the family's own env
+	// builder is used.
+	BuildEnv func(extra map[string]string) []string
+
+	// ResolveNativeFromShim optionally replaces the family's Windows
+	// shim→native resolver. Shim layouts are vendor-specific: codearts ships
+	// bin\codearts.exe beside its .cmd, while codefree-o's npm .cmd points
+	// into node_modules\@srdcloud\codefree-o\bin. When nil the family's own
+	// resolver is used.
+	ResolveNativeFromShim func(shimPath string, statFn func(string) (os.FileInfo, error)) string
 }
 
 // ModelDiscoveryFunc discovers available models for a runtime identity.
@@ -96,6 +113,31 @@ var BuiltinRuntimes = []BuiltinRuntime{
 		DefaultExecutable: "omp",
 		ProviderLabel:     "omp",
 		ModelDiscovery:    discoverOmpModels,
+	},
+	{
+		// codefree-o (srdcloud CodeFree) is an OpenCode-derived CLI whose
+		// `run --format json --auto` event stream is compatible with the
+		// CodeArts protocol family (verified against codefree-o 1.12.0:
+		// step_start/text/tool_use/step_finish/error, --session resume,
+		// OPENCODE_CONFIG_CONTENT MCP injection). Its launcher differs from
+		// CodeArts's: the npm shim exports no environment and points into
+		// node_modules, so BuildEnv and ResolveNativeFromShim override the
+		// family defaults. Skills live in .codefree-o/skills (project) and
+		// ~/.codefree-o/.config/skills (user), per the CLI's own documented
+		// layout.
+		ID:                    "codefreeo",
+		ProtocolFamily:        "codearts",
+		DefaultCommand:        "codefree-o",
+		EnvPrefix:             "MULTICA_CODEFREEO",
+		DisplayName:           "CodeFree-O",
+		SkillsDir:             ".codefree-o/skills",
+		UserSkillsDir:         ".codefree-o/.config/skills",
+		LaunchHeader:          "codefree-o (json mode)",
+		DefaultExecutable:     "codefree-o",
+		ProviderLabel:         "codefree-o",
+		ModelDiscovery:        discoverCodefreeoModels,
+		BuildEnv:              buildCodefreeoEnv,
+		ResolveNativeFromShim: resolveCodefreeoNativeFromShim,
 	},
 }
 
@@ -142,6 +184,21 @@ type backendOverrideApplicator interface {
 func (b *piBackend) applyBuiltinRuntimeOverrides(desc BuiltinRuntime) {
 	b.defaultExecutable = desc.DefaultExecutable
 	b.providerLabel = desc.ProviderLabel
+}
+
+// codeartsBackend implements the same contract, plus the optional env/shim
+// overrides a fork needs when its official launcher differs from the
+// family's (codefree-o; see codefreeo.go). Zero-value fields keep the
+// CodeArts family behaviour byte-for-byte.
+func (b *codeartsBackend) applyBuiltinRuntimeOverrides(desc BuiltinRuntime) {
+	b.defaultExecutable = desc.DefaultExecutable
+	b.providerLabel = desc.ProviderLabel
+	if desc.BuildEnv != nil {
+		b.buildEnv = desc.BuildEnv
+	}
+	if desc.ResolveNativeFromShim != nil {
+		b.resolveNative = desc.ResolveNativeFromShim
+	}
 }
 
 // ResolveBackend is the single production entry point the daemon uses to
