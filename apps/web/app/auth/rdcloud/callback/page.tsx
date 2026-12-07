@@ -23,7 +23,11 @@ function RdcloudCallback() {
       callbackPath: "/auth/rdcloud/callback",
       label: "srdcloud",
       loginWithProvider: loginWithRdcloud,
-      exchangeCode: (code, redirectUri) => api.rdcloudLogin(code, redirectUri),
+      exchangeCode: (code, redirectUri, codeVerifier) => {
+        // Keep the two-argument contract when no PKCE verifier is bound.
+        const args: [] | [string] = codeVerifier ? [codeVerifier] : [];
+        return api.rdcloudLogin(code, redirectUri, ...args);
+      },
     }),
     [loginWithRdcloud],
   );

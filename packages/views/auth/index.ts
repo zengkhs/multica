@@ -18,4 +18,6 @@ export type {
   GoogleOAuthStateMetadata,
   StoredGoogleOAuthState,
 } from "./google-oauth-state";
+export { createPkcePair } from "./pkce";
+export type { PkcePair } from "./pkce";
 export { useLogout } from "./use-logout";

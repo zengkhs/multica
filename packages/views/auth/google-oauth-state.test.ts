@@ -68,6 +68,27 @@ describe("google-oauth-state", () => {
     expect(consumeGoogleOAuthState(s2)?.next).toBe("/second");
   });
 
+  it("binds a PKCE code verifier to the state and consumes it once", () => {
+    const verifier = "v".repeat(43);
+    const state = createGoogleOAuthState({ codeVerifier: verifier });
+    expect(peekGoogleOAuthState(state)?.codeVerifier).toBe(verifier);
+    expect(consumeGoogleOAuthState(state)?.codeVerifier).toBe(verifier);
+    expect(consumeGoogleOAuthState(state)).toBeNull();
+  });
+
+  it("rejects a stored state whose codeVerifier is not a string", () => {
+    const state = createGoogleOAuthState({ next: "/invite/abc" });
+    const raw = JSON.parse(
+      window.sessionStorage.getItem("multica_google_oauth_states")!,
+    ) as Array<Record<string, unknown>>;
+    raw[0]!.codeVerifier = 42;
+    window.sessionStorage.setItem(
+      "multica_google_oauth_states",
+      JSON.stringify(raw),
+    );
+    expect(consumeGoogleOAuthState(state)).toBeNull();
+  });
+
   it("builds Desktop callback URLs with optional nonce", () => {
     expect(buildDesktopCallbackUrl("jwt-1")).toBe(
       "multica://auth/callback?token=jwt-1",

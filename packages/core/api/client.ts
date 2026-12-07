@@ -1481,11 +1481,20 @@ export class ApiClient {
     });
   }
 
-  /** srdcloud (研发云) SSO — same authorization-code contract as Google. */
-  async rdcloudLogin(code: string, redirectUri: string): Promise<LoginResponse> {
+  /** srdcloud (研发云) SSO — same authorization-code contract as Google, plus
+   *  the optional PKCE verifier bound to the authorize leg's S256 challenge. */
+  async rdcloudLogin(
+    code: string,
+    redirectUri: string,
+    codeVerifier?: string,
+  ): Promise<LoginResponse> {
     return this.fetch("/auth/rdcloud", {
       method: "POST",
-      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+      body: JSON.stringify({
+        code,
+        redirect_uri: redirectUri,
+        ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
+      }),
     });
   }
 

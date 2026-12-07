@@ -50,11 +50,16 @@ export interface OAuthCallbackProvider {
   /** Provider name used in log messages. */
   label: string;
   /** Browser-session login (normal web flow). */
-  loginWithProvider: (code: string, redirectUri: string) => Promise<User>;
+  loginWithProvider: (
+    code: string,
+    redirectUri: string,
+    codeVerifier?: string,
+  ) => Promise<User>;
   /** Bare code→token exchange (CLI and Desktop flows). */
   exchangeCode: (
     code: string,
     redirectUri: string,
+    codeVerifier?: string,
   ) => Promise<{ token: string; user: User }>;
 }
 
@@ -157,6 +162,11 @@ export function OAuthCallbackContent({
     const nextUrl = sanitizeNextUrl(oauthState.next ?? null);
     const cliCallback = oauthState.cliCallback ?? null;
     const cliState = oauthState.cliState ?? "";
+    // PKCE: the srdcloud authorize leg binds a verifier to this state record.
+    // Google never sets it; the spread keeps those calls two-argument.
+    const verifierArgs: [] | [string] = oauthState.codeVerifier
+      ? [oauthState.codeVerifier]
+      : [];
 
     if (
       cliCallback !== null &&
@@ -174,7 +184,7 @@ export function OAuthCallbackContent({
       // CLI login flow: exchange the code for a JWT, then require explicit
       // user confirmation showing the callback host before redirecting.
       provider
-        .exchangeCode(code, redirectUri)
+        .exchangeCode(code, redirectUri, ...verifierArgs)
         .then(({ token, user }) => {
           setPendingCliAuth({
             token,
@@ -193,7 +203,7 @@ export function OAuthCallbackContent({
     } else if (isDesktop) {
       // Desktop flow: exchange code for token, then redirect via deep link
       provider
-        .exchangeCode(code, redirectUri)
+        .exchangeCode(code, redirectUri, ...verifierArgs)
         .then(({ token }) => {
           setDesktopHandoff({ token, nonce: desktopNonce });
           window.location.href = buildDesktopCallbackUrl(token, desktopNonce);
@@ -208,7 +218,7 @@ export function OAuthCallbackContent({
     } else {
       // Normal web flow
       provider
-        .loginWithProvider(code, redirectUri)
+        .loginWithProvider(code, redirectUri, ...verifierArgs)
         .then(async (loggedInUser) => {
           const wsList = await api.listWorkspaces();
           qc.setQueryData(workspaceKeys.list(), wsList);

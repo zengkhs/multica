@@ -49,7 +49,11 @@ export interface AuthState {
   sendCode: (email: string) => Promise<void>;
   verifyCode: (email: string, code: string) => Promise<User>;
   loginWithGoogle: (code: string, redirectUri: string) => Promise<User>;
-  loginWithRdcloud: (code: string, redirectUri: string) => Promise<User>;
+  loginWithRdcloud: (
+    code: string,
+    redirectUri: string,
+    codeVerifier?: string,
+  ) => Promise<User>;
   loginWithToken: (token: string) => Promise<User>;
   logout: () => void;
   sessionExpired: (reason?: SessionEndReason) => void;
@@ -106,8 +110,13 @@ export function createAuthStore(options: AuthStoreOptions) {
       return user;
     },
 
-    loginWithRdcloud: async (code: string, redirectUri: string) => {
-      const { token, user } = await api.rdcloudLogin(code, redirectUri);
+    loginWithRdcloud: async (
+      code: string,
+      redirectUri: string,
+      codeVerifier?: string,
+    ) => {
+      const args: [] | [string] = codeVerifier ? [codeVerifier] : [];
+      const { token, user } = await api.rdcloudLogin(code, redirectUri, ...args);
       if (!cookieAuth) {
         storage.setItem("multica_token", token);
         api.setToken(token);

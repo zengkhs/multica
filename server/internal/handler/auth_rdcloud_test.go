@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -291,6 +292,64 @@ func TestRdcloudLoginRedirectURIPreference(t *testing.T) {
 	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest)
 }
 
+// The PKCE verifier bound to the authorize leg must reach the token exchange
+// verbatim; without one the form must not carry an empty code_verifier.
+func TestRdcloudLoginForwardsCodeVerifier(t *testing.T) {
+	setRdcloudTestEnv(t)
+	for _, tt := range []struct {
+		name         string
+		requestBody  string
+		wantVerifier string
+	}{
+		{"present", `{"code":"test-code","code_verifier":"verifier-43-chars"}`, "verifier-43-chars"},
+		{"absent", `{"code":"test-code"}`, ""},
+		{"blank", `{"code":"test-code","code_verifier":"   "}`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHandler(Config{})
+			h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == rdcloudTestUserinfoURL {
+					// No email: stops before any user is created (DB-independent).
+					return rdcloudResponse(req, http.StatusOK, `{"sub":"u-1"}`), nil
+				}
+				if err := req.ParseForm(); err != nil {
+					t.Fatal(err)
+				}
+				if got := req.PostForm.Get("code_verifier"); got != tt.wantVerifier {
+					t.Fatalf("code_verifier = %q, want %q", got, tt.wantVerifier)
+				}
+				if tt.wantVerifier == "" {
+					if _, ok := req.PostForm["code_verifier"]; ok {
+						t.Fatal("an absent verifier must not add an empty form key")
+					}
+				}
+				return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token"}`), nil
+			})}
+			req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(tt.requestBody))
+			testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest)
+		})
+	}
+}
+
+// GitHub-style gateways can report errors form-encoded; the actionable
+// invalid-grant diagnosis must survive that shape too.
+func TestRdcloudLoginFormEncodedInvalidGrant(t *testing.T) {
+	setRdcloudTestEnv(t)
+	h := newTestHandler(Config{})
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		return rdcloudResponse(req, http.StatusBadRequest, `error=invalid_grant&error_description=code+expired`), nil
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	var got struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest).JSON(&got)
+	if got.Code != "oauth_code_invalid" {
+		t.Fatalf("code = %q, want oauth_code_invalid", got.Code)
+	}
+}
+
 func TestRdcloudLoginActionableErrorCodes(t *testing.T) {
 	setRdcloudTestEnv(t)
 	tests := []struct {
@@ -393,9 +452,22 @@ func TestParseRdcloudTokenResponse(t *testing.T) {
 		{name: "bare", body: `{"access_token":"a","refresh_token":"r","expires_in":1800}`, wantAccess: "a", wantRefresh: "r", wantExpires: 1800},
 		{name: "data envelope", body: `{"code":0,"data":{"access_token":"a","expires_in":60}}`, wantAccess: "a", wantExpires: 60},
 		{name: "result envelope", body: `{"result":{"access_token":"a"}}`, wantAccess: "a"},
-        {name: "no token", body: `{}`, wantAccess: ""},
+		{name: "no token", body: `{}`, wantAccess: ""},
 		{name: "null", body: `null`, wantErr: true},
 		{name: "malformed", body: `{`, wantErr: true},
+		// Vendor spellings observed in the CodeFreeSpace desktop client.
+		{name: "xcf only", body: `{"x_cf_token":"xa","x_cf_refresh_token":"xr","x_cf_token_expires_in":900}`, wantAccess: "xa", wantRefresh: "xr", wantExpires: 900},
+		{name: "standard wins over xcf", body: `{"access_token":"a","x_cf_token":"xa","expires_in":60,"x_cf_token_expires_in":900}`, wantAccess: "a", wantExpires: 60},
+		{name: "xcf refresh fallback", body: `{"access_token":"a","x_cf_refresh_token":"xr"}`, wantAccess: "a", wantRefresh: "xr"},
+		{name: "xcf envelope", body: `{"code":0,"data":{"x_cf_token":"xa","x_cf_token_expires_in":30}}`, wantAccess: "xa", wantExpires: 30},
+		{name: "form encoded", body: `access_token=a&refresh_token=r&token_type=bearer&expires_in=1800`, wantAccess: "a", wantRefresh: "r", wantExpires: 1800},
+		{name: "form xcf", body: `x_cf_token=xa&x_cf_refresh_token=xr&x_cf_token_expires_in=60`, wantAccess: "xa", wantRefresh: "xr", wantExpires: 60},
+		{name: "form url encoded values", body: `access_token=a%2Bb%2Fc&expires_in=45`, wantAccess: "a+b/c", wantExpires: 45},
+		{name: "json string wrapper", body: `"access_token=a&expires_in=30"`, wantAccess: "a", wantExpires: 30},
+		{name: "json string wrapper object", body: `"{\"access_token\":\"a\"}"`, wantAccess: "a"},
+		{name: "form without token", body: `foo=bar`, wantAccess: ""},
+		{name: "form bad escape", body: `access_token=%zz`, wantErr: true},
+		{name: "empty body", body: ``, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -673,6 +745,82 @@ func TestRdcloudIdentityWithoutSecretBoxStoresNoTokens(t *testing.T) {
 	}
 	if accessEnc != nil || refreshEnc != nil {
 		t.Fatal("provider tokens must not be persisted without an at-rest key")
+	}
+}
+
+// The full vendor shape observed in the CodeFreeSpace desktop client: a
+// form-encoded x_cf_* token response and a profile carrying userAccount.
+// The exchanged x_cf token must be the Bearer credential and must round-trip
+// through the at-rest seal.
+func TestRdcloudLoginVendorTokenShape(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	if !rdcloudIdentityTable(t) {
+		t.Skip("migration 781 not applied")
+	}
+	setRdcloudTestEnv(t)
+	email := "rdcloud-vendor-shape@example.com"
+	// Default email-prefix name: the handler backfills the profile's
+	// userAccount as the display name for such users.
+	userID := dbfx.User(t, "rdcloud-vendor-shape", email)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM rdcloud_identity WHERE user_id = $1`, userID)
+	})
+
+	key := bytes.Repeat([]byte{9}, 32)
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatalf("secretbox: %v", err)
+	}
+	h := newTestHandler(Config{AllowSignup: true})
+	h.Queries = testHandler.Queries
+	h.DB = testPool
+	h.RdcloudSecretBox = box
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK,
+				`x_cf_token=vendor-access&x_cf_refresh_token=vendor-refresh&x_cf_token_expires_in=1800`), nil
+		case rdcloudTestUserinfoURL:
+			if req.Header.Get("Authorization") != "Bearer vendor-access" {
+				t.Fatal("userinfo request did not use the x_cf token as Bearer")
+			}
+			return rdcloudResponse(req, http.StatusOK,
+				`{"userId":"srd-vendor-1","userAccount":"Vendor Account","email":"`+email+`"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud",
+		strings.NewReader(`{"code":"test-code","code_verifier":"verifier-43-chars"}`))
+	var got LoginResponse
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK).JSON(&got)
+	if got.User.ID != userID || got.User.Name != "Vendor Account" {
+		t.Fatalf("vendor-shape login resolved the wrong user/name: %+v", got.User)
+	}
+
+	var accessEnc, refreshEnc []byte
+	var expiresAt *time.Time
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT access_token_enc, refresh_token_enc, token_expires_at
+		FROM rdcloud_identity WHERE user_id = $1`, userID).
+		Scan(&accessEnc, &refreshEnc, &expiresAt); err != nil {
+		t.Fatalf("read rdcloud_identity: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		enc  []byte
+		want string
+	}{{"access", accessEnc, "vendor-access"}, {"refresh", refreshEnc, "vendor-refresh"}} {
+		opened, err := box.Open(tc.enc)
+		if err != nil || string(opened) != tc.want {
+			t.Fatalf("%s token did not round-trip through the secretbox: %v", tc.name, err)
+		}
+	}
+	if expiresAt == nil || time.Until(*expiresAt) <= 0 {
+		t.Fatal("x_cf_token_expires_in must populate token_expires_at")
 	}
 }
 

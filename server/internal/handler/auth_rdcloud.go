@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,8 +23,7 @@ import (
 
 // srdcloud (研发云) SSO login — the authorization-code sibling of GoogleLogin.
 //
-// The unified-auth protocol details (P1 in the adaptation plan) are not final,
-// so every endpoint is operator-configured through env and the provider-facing
+// Every endpoint is operator-configured through env and the provider-facing
 // surface is isolated in this file:
 //
 //	RDCLOUD_CLIENT_ID      OAuth client id (also exposed via /api/config)
@@ -33,12 +33,28 @@ import (
 //	RDCLOUD_USERINFO_URL   access-token → profile endpoint
 //	RDCLOUD_REDIRECT_URI   optional server-side default redirect URI
 //
+// Wire facts verified against the vendor's own desktop client (CodeFreeSpace
+// srdcloud-authentication) and a read-only endpoint probe:
+//   - authorize/token are GitHub-style /login/oauth/authorize and
+//     /login/oauth/access_token paths on the unified-auth host;
+//   - the authorize leg carries a PKCE S256 challenge and the exchange leg
+//     replays the code_verifier;
+//   - token responses may be JSON, a JSON-encoded string, or form-encoded,
+//     and may spell tokens x_cf_token / x_cf_refresh_token with
+//     x_cf_token_expires_in (seconds);
+//   - the desktop refreshes with grant_type=refresh_x_cf_token (not needed
+//     here: Multica sessions do not outlive the provider access token);
+//   - the login-stage profile call presents the OAuth access token as a plain
+//     Bearer credential; the signed X-Cf-* business headers only apply after
+//     the vendor's business-token handshake, which Multica does not perform.
+//
 // The flow mirrors Google exactly: the frontend validates the CSRF state,
-// posts {code, redirect_uri} here, and the handler exchanges the code, fetches
-// the profile, resolves the Multica user BY EMAIL (findOrCreateUser), seals
-// the provider tokens into rdcloud_identity, and issues the Multica JWT. A
-// future CAS-style variant only needs to replace exchangeRdcloudCode /
-// fetchRdcloudUserInfo below; the user-resolution and session half is shared.
+// posts {code, redirect_uri, code_verifier?} here, and the handler exchanges
+// the code, fetches the profile, resolves the Multica user BY EMAIL
+// (findOrCreateUser), seals the provider tokens into rdcloud_identity, and
+// issues the Multica JWT. Remaining provider differences stay isolated in
+// exchangeRdcloudCode / fetchRdcloudUserInfo below; the user-resolution and
+// session half is shared.
 
 const (
 	rdcloudLoginCodeAccountDisabled     = "account_disabled"
@@ -51,16 +67,39 @@ const (
 type RdcloudLoginRequest struct {
 	Code        string `json:"code"`
 	RedirectURI string `json:"redirect_uri"`
+	// CodeVerifier is the PKCE (RFC 7636) verifier bound to the authorize
+	// leg's S256 challenge. Optional: gateways without PKCE keep working.
+	CodeVerifier string `json:"code_verifier"`
 }
 
-// rdcloudTokenResponse is the standard OAuth2 token shape. Enterprise
-// gateways sometimes wrap it in a data/result envelope; parseRdcloudTokenResponse
-// accepts both.
+// rdcloudTokenResponse accepts the standard OAuth2 token shape and the
+// vendor's x_cf_* spellings side by side. Enterprise gateways sometimes wrap
+// the payload in a data/result envelope or return it form-encoded;
+// parseRdcloudTokenResponse accepts all of those.
 type rdcloudTokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int64  `json:"expires_in"`
+	AccessToken     string `json:"access_token"`
+	RefreshToken    string `json:"refresh_token"`
+	TokenType       string `json:"token_type"`
+	ExpiresIn       int64  `json:"expires_in"`
+	XcfToken        string `json:"x_cf_token"`
+	XcfRefreshToken string `json:"x_cf_refresh_token"`
+	XcfExpiresIn    int64  `json:"x_cf_token_expires_in"`
+}
+
+// normalize folds the vendor spellings into the standard fields. The standard
+// access_token wins when both are present: it is the credential the vendor's
+// own login-stage profile call presents as Bearer. x_cf_* is the fallback for
+// gateways that only emit the business-token shape.
+func (t *rdcloudTokenResponse) normalize() {
+	if strings.TrimSpace(t.AccessToken) == "" {
+		t.AccessToken = t.XcfToken
+	}
+	if strings.TrimSpace(t.RefreshToken) == "" {
+		t.RefreshToken = t.XcfRefreshToken
+	}
+	if t.ExpiresIn == 0 {
+		t.ExpiresIn = t.XcfExpiresIn
+	}
 }
 
 // isJSONNull reports a literal JSON null body. Unmarshalling null into a struct
@@ -72,13 +111,33 @@ func isJSONNull(body []byte) bool {
 }
 
 func parseRdcloudTokenResponse(body []byte) (*rdcloudTokenResponse, error) {
-	if isJSONNull(body) {
+	payload := strings.TrimSpace(string(body))
+	if payload == "" || payload == "null" {
 		return nil, errors.New("srdcloud token response is null")
 	}
+	// Some gateways JSON-encode the whole payload as a string; unwrap once.
+	if strings.HasPrefix(payload, "\"") {
+		var inner string
+		if err := json.Unmarshal([]byte(payload), &inner); err != nil {
+			return nil, err
+		}
+		payload = strings.TrimSpace(inner)
+		if payload == "" || payload == "null" {
+			return nil, errors.New("srdcloud token response is null")
+		}
+	}
+	if strings.HasPrefix(payload, "{") {
+		return parseRdcloudTokenJSON([]byte(payload))
+	}
+	return parseRdcloudTokenForm(payload)
+}
+
+func parseRdcloudTokenJSON(body []byte) (*rdcloudTokenResponse, error) {
 	var direct rdcloudTokenResponse
 	if err := json.Unmarshal(body, &direct); err != nil {
 		return nil, err
 	}
+	direct.normalize()
 	if strings.TrimSpace(direct.AccessToken) != "" {
 		return &direct, nil
 	}
@@ -90,12 +149,51 @@ func parseRdcloudTokenResponse(body []byte) (*rdcloudTokenResponse, error) {
 				continue
 			}
 			var nested rdcloudTokenResponse
-			if json.Unmarshal(raw, &nested) == nil && strings.TrimSpace(nested.AccessToken) != "" {
-				return &nested, nil
+			if json.Unmarshal(raw, &nested) == nil {
+				nested.normalize()
+				if strings.TrimSpace(nested.AccessToken) != "" {
+					return &nested, nil
+				}
 			}
 		}
 	}
 	return &direct, nil
+}
+
+// parseRdcloudTokenForm handles GitHub-style form-encoded token bodies
+// (access_token=...&token_type=...&expires_in=...), which the vendor desktop
+// client explicitly supports alongside JSON.
+func parseRdcloudTokenForm(payload string) (*rdcloudTokenResponse, error) {
+	vals, err := url.ParseQuery(payload)
+	if err != nil {
+		return nil, err
+	}
+	tok := &rdcloudTokenResponse{
+		AccessToken:     vals.Get("access_token"),
+		RefreshToken:    vals.Get("refresh_token"),
+		TokenType:       vals.Get("token_type"),
+		XcfToken:        vals.Get("x_cf_token"),
+		XcfRefreshToken: vals.Get("x_cf_refresh_token"),
+	}
+	tok.ExpiresIn, _ = strconv.ParseInt(strings.TrimSpace(vals.Get("expires_in")), 10, 64)
+	tok.XcfExpiresIn, _ = strconv.ParseInt(strings.TrimSpace(vals.Get("x_cf_token_expires_in")), 10, 64)
+	tok.normalize()
+	return tok, nil
+}
+
+// rdcloudProviderErrorCode extracts the OAuth `error` code from a JSON or
+// form-encoded error body.
+func rdcloudProviderErrorCode(body []byte) string {
+	var tokenErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &tokenErr); err == nil && tokenErr.Error != "" {
+		return tokenErr.Error
+	}
+	if vals, err := url.ParseQuery(strings.TrimSpace(string(body))); err == nil {
+		return vals.Get("error")
+	}
+	return ""
 }
 
 // rdcloudUserInfo accepts the common profile field spellings side by side:
@@ -113,6 +211,7 @@ type rdcloudUserInfo struct {
 	DisplayName string `json:"displayName"`
 	NickName    string `json:"nickName"`
 	UserName    string `json:"userName"`
+	UserAccount string `json:"userAccount"`
 	Picture     string `json:"picture"`
 	Avatar      string `json:"avatar"`
 	AvatarURL   string `json:"avatarUrl"`
@@ -137,7 +236,7 @@ func (u *rdcloudUserInfo) emailAddr() string {
 }
 
 func (u *rdcloudUserInfo) displayName() string {
-	for _, v := range []string{u.Name, u.DisplayName, u.NickName, u.UserName} {
+	for _, v := range []string{u.Name, u.DisplayName, u.NickName, u.UserName, u.UserAccount} {
 		if strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
 		}
@@ -244,6 +343,9 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 		"redirect_uri":  {redirectURI},
 		"grant_type":    {"authorization_code"},
 	}
+	if verifier := strings.TrimSpace(req.CodeVerifier); verifier != "" {
+		tokenForm.Set("code_verifier", verifier)
+	}
 	tokenReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, tokenURL, strings.NewReader(tokenForm.Encode()))
 	if err != nil {
 		slog.Error("failed to create rdcloud token request", "error", err)
@@ -269,11 +371,7 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 		// Never log the raw body: a misconfigured gateway can echo request
 		// parameters (including the client secret) in error payloads.
 		slog.Error("rdcloud oauth token exchange returned error", "status", tokenResp.StatusCode)
-		var tokenErr struct {
-			Error string `json:"error"`
-		}
-		if err := json.Unmarshal(tokenBody, &tokenErr); err == nil &&
-			tokenResp.StatusCode == http.StatusBadRequest && tokenErr.Error == "invalid_grant" {
+		if tokenResp.StatusCode == http.StatusBadRequest && rdcloudProviderErrorCode(tokenBody) == "invalid_grant" {
 			writeErrorCode(w, http.StatusBadRequest, rdcloudLoginCodeInvalidOAuthCode, "failed to exchange code with srdcloud")
 			return
 		}

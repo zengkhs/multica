@@ -185,6 +185,40 @@ describe("RdcloudCallbackPage", () => {
     expect(mockedApi.googleLogin).not.toHaveBeenCalled();
   });
 
+  it("replays the PKCE verifier bound to the OAuth state", async () => {
+    seedOAuthState({ codeVerifier: "verifier-43-chars" });
+    renderCallback();
+    await waitFor(() => {
+      expect(mockLoginWithRdcloud).toHaveBeenCalledWith(
+        "test-code",
+        expect.stringContaining("/auth/rdcloud/callback"),
+        "verifier-43-chars",
+      );
+    });
+  });
+
+  it("passes the PKCE verifier through the CLI exchange", async () => {
+    const { api: mockedApi } = await import("@multica/core/api");
+    const mockRdcloudLogin = mockedApi.rdcloudLogin as ReturnType<typeof vi.fn>;
+    seedOAuthState({
+      cliCallback: "http://127.0.0.1:46233/callback",
+      cliState: "abc123",
+      codeVerifier: "verifier-43-chars",
+    });
+    mockRdcloudLogin.mockResolvedValue({
+      token: "cli-jwt-token",
+      user: makeUser(),
+    });
+    renderCallback();
+    await waitFor(() => {
+      expect(mockRdcloudLogin).toHaveBeenCalledWith(
+        "test-code",
+        expect.stringContaining("/auth/rdcloud/callback"),
+        "verifier-43-chars",
+      );
+    });
+  });
+
   it("routes an un-onboarded user with no invitations to /onboarding", async () => {
     renderCallback();
     await waitFor(() => {

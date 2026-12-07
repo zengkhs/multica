@@ -4,6 +4,8 @@ export interface GoogleOAuthStateMetadata {
   next?: string;
   cliCallback?: string;
   cliState?: string;
+  /** PKCE (RFC 7636) verifier for providers that use S256 challenges (srdcloud). */
+  codeVerifier?: string;
 }
 
 export interface StoredGoogleOAuthState extends GoogleOAuthStateMetadata {
@@ -60,6 +62,9 @@ function isStoredState(value: unknown): value is StoredGoogleOAuthState {
     return false;
   }
   if (candidate.cliState !== undefined && typeof candidate.cliState !== "string") {
+    return false;
+  }
+  if (candidate.codeVerifier !== undefined && typeof candidate.codeVerifier !== "string") {
     return false;
   }
   return true;
@@ -119,6 +124,9 @@ export function createGoogleOAuthState(
       ? { cliCallback: metadata.cliCallback }
       : {}),
     ...(metadata.cliState !== undefined ? { cliState: metadata.cliState } : {}),
+    ...(metadata.codeVerifier !== undefined
+      ? { codeVerifier: metadata.codeVerifier }
+      : {}),
   };
 
   if (storage) {
