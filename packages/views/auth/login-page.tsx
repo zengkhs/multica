@@ -46,6 +46,15 @@ interface GoogleAuthConfig {
   statePayload?: GoogleOAuthStateMetadata;
 }
 
+/** srdcloud (研发云) unified-auth SSO. The authorize endpoint is operator-configured
+ *  (RDCLOUD_AUTH_URL) rather than a fixed vendor URL, so it comes from the server. */
+interface RdcloudAuthConfig {
+  clientId: string;
+  authUrl: string;
+  redirectUri: string;
+  statePayload?: GoogleOAuthStateMetadata;
+}
+
 interface CliCallbackConfig {
   /** Validated localhost callback URL */
   url: string;
@@ -61,6 +70,8 @@ interface LoginPageProps {
   onSuccess: () => void;
   /** Google OAuth config. Omit to disable Google login. */
   google?: GoogleAuthConfig;
+  /** srdcloud OAuth config. Omit to disable srdcloud login. */
+  rdcloud?: RdcloudAuthConfig;
   /** CLI callback config for authorizing CLI tools. */
   cliCallback?: CliCallbackConfig;
   /** Called after a token is obtained (e.g. to set cookies). */
@@ -80,6 +91,7 @@ export function LoginPage({
   logo,
   onSuccess,
   google,
+  rdcloud,
   cliCallback,
   onTokenObtained,
   onGoogleLogin,
@@ -290,6 +302,22 @@ export function LoginPage({
     window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
   };
 
+  const handleRdcloudLogin = () => {
+    if (!rdcloud) return;
+    // Same CSRF state mechanism as Google: only the opaque random token travels
+    // in the OAuth `state` parameter; the flow metadata stays in sessionStorage.
+    const state = createGoogleOAuthState(rdcloud.statePayload);
+    const params = new URLSearchParams({
+      client_id: rdcloud.clientId,
+      redirect_uri: rdcloud.redirectUri,
+      response_type: "code",
+      scope: "openid email profile",
+      state,
+    });
+    // eslint-disable-next-line no-restricted-syntax -- web OAuth redirect to the operator-configured unified-auth endpoint
+    window.location.href = `${rdcloud.authUrl}${rdcloud.authUrl.includes("?") ? "&" : "?"}${params}`;
+  };
+
   // CLI confirm step
 
   if (step === "cli_confirm" && existingUser && cliCallback) {
@@ -464,6 +492,31 @@ export function LoginPage({
                 />
               </svg>
               {t(($) => $.signin.google)}
+            </Button>
+          )}
+          {rdcloud && (
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full"
+              size="lg"
+              onClick={handleRdcloudLogin}
+              disabled={loading}
+            >
+              <svg
+                className="mr-2 h-4 w-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+              {t(($) => $.signin.rdcloud)}
             </Button>
           )}
           {extra && <div className="w-full pt-1 text-center">{extra}</div>}

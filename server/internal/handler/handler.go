@@ -303,6 +303,9 @@ type Handler struct {
 	CloudClient                  cloudProxy
 	// Test-only HTTP override; nil uses the default client in production.
 	googleOAuthHTTPClient *http.Client
+	// Test-only HTTP override for the srdcloud SSO calls; nil uses the
+	// default client in production.
+	rdcloudOAuthHTTPClient *http.Client
 	// Optional overrides for per-email verification code lockout policy. Zero
 	// values select the production defaults (10 consecutive failures → 15m).
 	VerificationLockoutThreshold int
@@ -465,6 +468,11 @@ type Handler struct {
 	// error rather than silently storing plaintext. Wired in
 	// cmd/server/router.go after New.
 	VCSSecretBox *secretbox.Box
+	// RdcloudSecretBox seals the srdcloud SSO provider tokens stored in
+	// rdcloud_identity at rest. Nil when MULTICA_RDCLOUD_SECRET_KEY is unset;
+	// login then skips token persistence rather than storing plaintext.
+	// Wired in cmd/server/router.go after New.
+	RdcloudSecretBox *secretbox.Box
 	// AgentSecrets seals agent custom_env / custom_args / mcp_config and
 	// workspace MCP server configs at rest. Nil when no key is configured,
 	// which keeps plaintext storage (see internal/agentsecret). Wired in

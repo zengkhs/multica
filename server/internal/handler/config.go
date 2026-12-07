@@ -29,6 +29,12 @@ type AppConfig struct {
 	// toggle signup or wire Google OAuth.
 	AllowSignup    bool   `json:"allow_signup"`
 	GoogleClientID string `json:"google_client_id,omitempty"`
+	// srdcloud (研发云) SSO public config: only the pieces the browser needs
+	// to build the authorize redirect. The client secret and the token /
+	// userinfo endpoints stay server-side and are never exposed here.
+	RdcloudClientID    string `json:"rdcloud_client_id,omitempty"`
+	RdcloudAuthURL     string `json:"rdcloud_auth_url,omitempty"`
+	RdcloudRedirectURI string `json:"rdcloud_redirect_uri,omitempty"`
 	// AllowPrivateCliCallback mirrors ALLOW_PRIVATE_CLI_CALLBACK so self-hosted
 	// deployments on a private LAN can explicitly opt in to RFC 1918 IPv4 CLI
 	// callbacks. Omitted when false so loopback-only remains the safe default.
@@ -145,6 +151,9 @@ func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 		IssueBatchOpsSupported:             true,
 		AllowSignup:                        os.Getenv("ALLOW_SIGNUP") != "false",
 		GoogleClientID:                     os.Getenv("GOOGLE_CLIENT_ID"),
+		RdcloudClientID:                    os.Getenv("RDCLOUD_CLIENT_ID"),
+		RdcloudAuthURL:                     os.Getenv("RDCLOUD_AUTH_URL"),
+		RdcloudRedirectURI:                 os.Getenv("RDCLOUD_REDIRECT_URI"),
 		AllowPrivateCliCallback:            os.Getenv("ALLOW_PRIVATE_CLI_CALLBACK") == "true",
 		WorkspaceCreationDisabled:          os.Getenv("DISABLE_WORKSPACE_CREATION") == "true",
 	}

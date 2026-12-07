@@ -1056,6 +1056,13 @@ export interface AppConfigResponse {
   cdn_signed?: boolean;
   allow_signup: boolean;
   google_client_id?: string;
+  /** srdcloud (研发云) unified-auth SSO. Present only on deployments that wired
+   * RDCLOUD_* env; the client secret and the token/userinfo endpoints are
+   * server-side only and never published here. Absent hides the srdcloud
+   * sign-in button entirely. */
+  rdcloud_client_id?: string;
+  rdcloud_auth_url?: string;
+  rdcloud_redirect_uri?: string;
   /** Whether this deployment explicitly opts in to RFC 1918 IPv4 CLI callbacks
    * (self-host LAN only; off by default so only loopback callbacks are allowed). */
   allow_private_cli_callback?: boolean;

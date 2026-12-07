@@ -78,6 +78,11 @@ export function AuthInitializer({
         configStore.getState().setAuthConfig({
           allowSignup: cfg.allow_signup,
           googleClientId: cfg.google_client_id,
+          // Absent on the managed cloud and on self-host deployments that did
+          // not wire unified auth — empty strings keep the srdcloud button hidden.
+          rdcloudClientId: cfg.rdcloud_client_id,
+          rdcloudAuthUrl: cfg.rdcloud_auth_url,
+          rdcloudRedirectUri: cfg.rdcloud_redirect_uri,
           // Explicit self-host opt-in; absent/false keeps CLI callbacks loopback-only.
           allowPrivateCliCallback: cfg.allow_private_cli_callback === true,
           // Old servers omit this field — treat that as "creation allowed"

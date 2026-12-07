@@ -1537,6 +1537,21 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		logSecretboxGateDisabled("vcs integration", "MULTICA_VCS_SECRET_KEY", err)
 	}
 
+	// srdcloud SSO at-rest encryption: seals the provider OAuth tokens stored
+	// in rdcloud_identity. Without it, login still works but tokens are not
+	// persisted (never plaintext).
+	if rdcloudKey, err := secretbox.LoadKey("MULTICA_RDCLOUD_SECRET_KEY"); err == nil {
+		box, err := newSecretBox("MULTICA_RDCLOUD_SECRET_KEY", rdcloudKey)
+		if err != nil {
+			slog.Error("rdcloud: secretbox.New failed; token persistence disabled", "error", err)
+		} else {
+			h.RdcloudSecretBox = box
+			slog.Info("rdcloud token encryption enabled")
+		}
+	} else {
+		logSecretboxGateDisabled("rdcloud token persistence", "MULTICA_RDCLOUD_SECRET_KEY", err)
+	}
+
 	// Plugin secrets use a dedicated deployment key. Keeping this separate from
 	// VCS and channel secrets gives operators an isolated rotation and blast
 	// radius; without it, saving a `secret` config field fails closed rather
@@ -1751,6 +1766,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.With(authRL).Post("/auth/send-code", h.SendCode)
 	r.With(authVerifyRL).Post("/auth/verify-code", h.VerifyCode)
 	r.With(authRL).Post("/auth/google", h.GoogleLogin)
+	r.With(authRL).Post("/auth/rdcloud", h.RdcloudLogin)
 	r.Post("/auth/logout", h.Logout)
 
 	// Public API

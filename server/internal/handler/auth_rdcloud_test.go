@@ -1,0 +1,729 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/middleware"
+	"github.com/multica-ai/multica/server/internal/testutil"
+	"github.com/multica-ai/multica/server/internal/util/secretbox"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+type rdcloudRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn rdcloudRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func rdcloudResponse(req *http.Request, status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}
+}
+
+const (
+	rdcloudTestTokenURL    = "https://srdcloud.example.com/oauth2/token"
+	rdcloudTestUserinfoURL = "https://srdcloud.example.com/oauth2/userinfo"
+)
+
+// setRdcloudTestEnv configures the minimum viable deployment. Tests that
+// exercise the "not configured" gate clear individual variables afterwards.
+func setRdcloudTestEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("RDCLOUD_CLIENT_ID", "test-client")
+	t.Setenv("RDCLOUD_CLIENT_SECRET", "test-secret")
+	t.Setenv("RDCLOUD_TOKEN_URL", rdcloudTestTokenURL)
+	t.Setenv("RDCLOUD_USERINFO_URL", rdcloudTestUserinfoURL)
+}
+
+func TestRdcloudOAuthDefaultClientHasTimeout(t *testing.T) {
+	h := newTestHandler(Config{})
+	if got := h.rdcloudHTTPClient().Timeout; got <= 0 {
+		t.Fatalf("production srdcloud OAuth client timeout = %s, want a bound", got)
+	}
+}
+
+func TestRdcloudLoginRequiresCode(t *testing.T) {
+	setRdcloudTestEnv(t)
+	h := newTestHandler(Config{})
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("a request without a code must not reach srdcloud: %s", req.URL)
+		return nil, nil
+	})}
+	for _, body := range []string{`{}`, `{"code":""}`, `{`} {
+		req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(body))
+		testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest)
+	}
+}
+
+// A deployment that has not been wired to unified auth must refuse cleanly
+// rather than dial an empty URL, and must not leak which variable is missing.
+func TestRdcloudLoginNotConfigured(t *testing.T) {
+	for _, missing := range []string{
+		"RDCLOUD_CLIENT_ID", "RDCLOUD_CLIENT_SECRET", "RDCLOUD_TOKEN_URL", "RDCLOUD_USERINFO_URL",
+	} {
+		t.Run(missing, func(t *testing.T) {
+			setRdcloudTestEnv(t)
+			t.Setenv(missing, "")
+			h := newTestHandler(Config{})
+			h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+				t.Fatalf("unconfigured login must not reach srdcloud: %s", req.URL)
+				return nil, nil
+			})}
+			req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+			var got struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusForbidden).JSON(&got)
+			if got.Code != "rdcloud_login_not_configured" || got.Error == "" {
+				t.Fatalf("got code=%q error=%q, want the not-configured gate", got.Code, got.Error)
+			}
+		})
+	}
+}
+
+func TestRdcloudLoginTokenFailures(t *testing.T) {
+	setRdcloudTestEnv(t)
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		readErr    error
+		requestErr error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "invalid grant", status: 400, body: `{"error":"invalid_grant"}`, wantStatus: 400, wantCode: "oauth_code_invalid"},
+		{name: "invalid client", status: 401, body: `{"error":"invalid_client"}`, wantStatus: 502},
+		{name: "redirect mismatch", status: 400, body: `{"error":"redirect_uri_mismatch"}`, wantStatus: 502},
+		{name: "unauthorized client", status: 400, body: `{"error":"unauthorized_client"}`, wantStatus: 502},
+		{name: "unknown provider error", status: 400, body: `{"error":"future_error"}`, wantStatus: 502},
+		{name: "rate limited", status: 429, body: `{"error":"rate_limit_exceeded"}`, wantStatus: 502},
+		{name: "provider unavailable", status: 503, body: `{"error":"temporarily_unavailable"}`, wantStatus: 502},
+		{name: "5xx takes precedence over invalid grant", status: 500, body: `{"error":"invalid_grant"}`, wantStatus: 502},
+		{name: "malformed provider error", status: 400, body: `<html>bad gateway</html>`, wantStatus: 502},
+		{name: "empty provider error", status: 400, wantStatus: 502},
+		{name: "malformed token", status: 200, body: `{`, wantStatus: 502},
+		{name: "missing access token", status: 200, body: `{}`, wantStatus: 502},
+		{name: "null token", status: 200, body: `null`, wantStatus: 502},
+		{name: "empty access token", status: 200, body: `{"access_token":""}`, wantStatus: 502},
+		{name: "blank access token", status: 200, body: `{"access_token":"   "}`, wantStatus: 502},
+		{name: "wrong access token type", status: 200, body: `{"access_token":42}`, wantStatus: 502},
+		{name: "read failure", status: 200, readErr: io.ErrUnexpectedEOF, wantStatus: 502},
+		{name: "transport failure", requestErr: errors.New("provider unavailable"), wantStatus: 502},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHandler(Config{})
+			h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != rdcloudTestTokenURL {
+					t.Fatalf("token failure must not fetch userinfo: %s", req.URL)
+				}
+				if tt.requestErr != nil {
+					return nil, tt.requestErr
+				}
+				resp := rdcloudResponse(req, tt.status, tt.body)
+				if tt.readErr != nil {
+					resp.Body = io.NopCloser(iotest.ErrReader(tt.readErr))
+				}
+				return resp, nil
+			})}
+			req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+			var got struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			testutil.Call(t, h.RdcloudLogin, req).Want(tt.wantStatus).JSON(&got)
+			if got.Code != tt.wantCode || got.Error == "" {
+				t.Fatalf("got code=%q error=%q, want code=%q and a fallback message", got.Code, got.Error, tt.wantCode)
+			}
+		})
+	}
+}
+
+func TestRdcloudLoginUserInfoFailures(t *testing.T) {
+	setRdcloudTestEnv(t)
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		readErr    error
+		requestErr error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "unauthorized", status: 401, body: `{"error":"unauthenticated"}`, wantStatus: 502},
+		{name: "forbidden", status: 403, body: `{"error":"forbidden"}`, wantStatus: 502},
+		{name: "rate limited", status: 429, body: `{"error":"rate_limited"}`, wantStatus: 502},
+		{name: "provider unavailable", status: 503, body: `{"error":"unavailable"}`, wantStatus: 502},
+		{name: "error status with profile fields", status: 500, body: `{"email":"user@example.com"}`, wantStatus: 502},
+		{name: "non-JSON provider failure", status: 502, body: `<html>bad gateway</html>`, wantStatus: 502},
+		{name: "missing email on a successful response", status: 200, body: `{"name":"No Email"}`, wantStatus: 400, wantCode: "rdcloud_account_no_email"},
+		{name: "blank email on a successful response", status: 200, body: `{"email":"   "}`, wantStatus: 400, wantCode: "rdcloud_account_no_email"},
+		{name: "subject without email", status: 200, body: `{"sub":"u-1"}`, wantStatus: 400, wantCode: "rdcloud_account_no_email"},
+		{name: "null profile", status: 200, body: `null`, wantStatus: 502},
+		{name: "malformed profile", status: 200, body: `{`, wantStatus: 502},
+		{name: "wrong email type", status: 200, body: `{"email":42}`, wantStatus: 502},
+		{name: "empty profile response", status: 200, wantStatus: 502},
+		{name: "read failure", status: 200, readErr: io.ErrUnexpectedEOF, wantStatus: 502},
+		{name: "unreadable provider failure", status: 503, readErr: io.ErrUnexpectedEOF, wantStatus: 502},
+		{name: "transport failure", requestErr: errors.New("provider unavailable"), wantStatus: 502},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHandler(Config{})
+			h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case rdcloudTestTokenURL:
+					return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token"}`), nil
+				case rdcloudTestUserinfoURL:
+					if tt.requestErr != nil {
+						return nil, tt.requestErr
+					}
+					resp := rdcloudResponse(req, tt.status, tt.body)
+					if tt.readErr != nil {
+						resp.Body = io.NopCloser(iotest.ErrReader(tt.readErr))
+					}
+					return resp, nil
+				default:
+					t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+					return nil, nil
+				}
+			})}
+			req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+			var got struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			testutil.Call(t, h.RdcloudLogin, req).Want(tt.wantStatus).JSON(&got)
+			if got.Code != tt.wantCode || got.Error == "" {
+				t.Fatalf("got code=%q error=%q, want code=%q and a fallback message", got.Code, got.Error, tt.wantCode)
+			}
+		})
+	}
+}
+
+// The token exchange must carry the authorization-code grant and the client
+// credentials, and the userinfo call must present the exchanged token.
+func TestRdcloudLoginWireContract(t *testing.T) {
+	setRdcloudTestEnv(t)
+	t.Setenv("RDCLOUD_REDIRECT_URI", "http://localhost/auth/rdcloud/callback")
+	h := newTestHandler(Config{})
+	requests := 0
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		requests++
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			if req.Method != http.MethodPost {
+				t.Fatalf("token exchange method = %s, want POST", req.Method)
+			}
+			if got := req.Header.Get("Content-Type"); got != "application/x-www-form-urlencoded" {
+				t.Errorf("token request Content-Type = %q", got)
+			}
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]string{
+				"code":          "test-code",
+				"client_id":     "test-client",
+				"client_secret": "test-secret",
+				"grant_type":    "authorization_code",
+				"redirect_uri":  "http://localhost/auth/rdcloud/callback",
+			}
+			for k, v := range want {
+				if got := req.PostForm.Get(k); got != v {
+					t.Errorf("token form %s = %q, want %q", k, got, v)
+				}
+			}
+			return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token","refresh_token":"test-refresh","expires_in":1800}`), nil
+		case rdcloudTestUserinfoURL:
+			if req.Header.Get("Authorization") != "Bearer test-token" {
+				t.Fatal("userinfo request did not use the exchanged token")
+			}
+			// No email: the flow stops before any user is created, which keeps
+			// this test independent of the database.
+			return rdcloudResponse(req, http.StatusOK, `{"sub":"u-1","name":"No Email"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest)
+	if requests != 2 {
+		t.Fatalf("requests = %d, want exactly one token exchange and one userinfo fetch", requests)
+	}
+}
+
+// An explicit redirect_uri from the browser wins over the server default, so
+// the web app and the CLI can use different callbacks with one deployment.
+func TestRdcloudLoginRedirectURIPreference(t *testing.T) {
+	setRdcloudTestEnv(t)
+	t.Setenv("RDCLOUD_REDIRECT_URI", "http://localhost/auth/rdcloud/callback")
+	h := newTestHandler(Config{})
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if err := req.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if got := req.PostForm.Get("redirect_uri"); got != "http://127.0.0.1:9999/cli" {
+			t.Fatalf("redirect_uri = %q, want the caller-supplied value", got)
+		}
+		return rdcloudResponse(req, http.StatusBadRequest, `{"error":"invalid_grant"}`), nil
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud",
+		bytes.NewBufferString(`{"code":"test-code","redirect_uri":"http://127.0.0.1:9999/cli"}`))
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest)
+}
+
+func TestRdcloudLoginActionableErrorCodes(t *testing.T) {
+	setRdcloudTestEnv(t)
+	tests := []struct {
+		name       string
+		cfg        Config
+		userBody   string
+		wantStatus int
+		wantCode   string
+		wantError  string
+	}{
+		{
+			name:       "signup prohibited",
+			cfg:        Config{AllowSignup: false},
+			userBody:   `{"email":"new@example.com"}`,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "signup_prohibited",
+			wantError:  "user registration is disabled on this self-hosted instance",
+		},
+		{
+			name:       "email not allowed",
+			cfg:        Config{AllowSignup: true, AllowedEmailDomains: []string{"company.com"}},
+			userBody:   `{"email":"new@example.com"}`,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "email_not_allowed",
+			wantError:  "email address or domain not allowed on this instance",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHandler(tt.cfg)
+			h.Queries = db.New(&mockDB{getUserErr: pgx.ErrNoRows})
+			h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case rdcloudTestTokenURL:
+					return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token"}`), nil
+				case rdcloudTestUserinfoURL:
+					return rdcloudResponse(req, http.StatusOK, tt.userBody), nil
+				default:
+					t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+					return nil, nil
+				}
+			})}
+			req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud",
+				bytes.NewBufferString(`{"code":"test-code","redirect_uri":"http://localhost/auth/rdcloud/callback"}`))
+			var got struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			testutil.Call(t, h.RdcloudLogin, req).Want(tt.wantStatus).JSON(&got)
+			if got.Code != tt.wantCode || got.Error != tt.wantError {
+				t.Fatalf("got code=%q error=%q, want code=%q error=%q", got.Code, got.Error, tt.wantCode, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestRdcloudLoginActionableErrorMapping(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		wantCode  string
+		wantError string
+	}{
+		{"account disabled", auth.ErrTemporarilyDisabledUser, "account_disabled", auth.TemporarilyDisabledUserError},
+		{"signup prohibited", ErrSignupProhibited, "signup_prohibited", ErrSignupProhibited.Error()},
+		{"email not allowed", ErrEmailNotAllowed, "email_not_allowed", ErrEmailNotAllowed.Error()},
+		{"wrapped signup restriction", fmt.Errorf("signup: %w", ErrEmailNotAllowed), "email_not_allowed", ErrEmailNotAllowed.Error()},
+		{"future signup restriction", SignupError{Message: "another signup restriction"}, "", "another signup restriction"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			req := httptest.NewRequest(http.MethodGet, "/auth/rdcloud", nil)
+			testutil.Call(t, func(w http.ResponseWriter, _ *http.Request) {
+				if !writeRdcloudLoginActionableError(w, tt.err) {
+					t.Fatalf("actionable error was not handled: %v", tt.err)
+				}
+			}, req).Want(http.StatusForbidden).JSON(&got)
+			if got.Code != tt.wantCode || got.Error != tt.wantError {
+				t.Fatalf("got code=%q error=%q, want code=%q error=%q", got.Code, got.Error, tt.wantCode, tt.wantError)
+			}
+		})
+	}
+}
+
+// P1 (the unified-auth wire format) is still open, so the parsers must accept
+// both the bare OAuth/OIDC shape and the enterprise envelope variants.
+func TestParseRdcloudTokenResponse(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		wantAccess  string
+		wantRefresh string
+		wantExpires int64
+		wantErr     bool
+	}{
+		{name: "bare", body: `{"access_token":"a","refresh_token":"r","expires_in":1800}`, wantAccess: "a", wantRefresh: "r", wantExpires: 1800},
+		{name: "data envelope", body: `{"code":0,"data":{"access_token":"a","expires_in":60}}`, wantAccess: "a", wantExpires: 60},
+		{name: "result envelope", body: `{"result":{"access_token":"a"}}`, wantAccess: "a"},
+        {name: "no token", body: `{}`, wantAccess: ""},
+		{name: "null", body: `null`, wantErr: true},
+		{name: "malformed", body: `{`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseRdcloudTokenResponse([]byte(tt.body))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected a parse error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got.AccessToken != tt.wantAccess || got.RefreshToken != tt.wantRefresh || got.ExpiresIn != tt.wantExpires {
+				t.Fatalf("got %+v, want access=%q refresh=%q expires=%d", got, tt.wantAccess, tt.wantRefresh, tt.wantExpires)
+			}
+		})
+	}
+}
+
+func TestParseRdcloudUserInfo(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantSub   string
+		wantEmail string
+		wantName  string
+		wantPic   string
+		wantErr   bool
+	}{
+		{
+			name: "oidc", body: `{"sub":"s1","email":"a@example.com","name":"A","picture":"p"}`,
+			wantSub: "s1", wantEmail: "a@example.com", wantName: "A", wantPic: "p",
+		},
+		{
+			name: "enterprise camelCase", body: `{"userId":"u1","mail":"b@example.com","displayName":"B","avatarUrl":"q"}`,
+			wantSub: "u1", wantEmail: "b@example.com", wantName: "B", wantPic: "q",
+		},
+		{
+			name: "snake and nickName", body: `{"user_id":"u2","email":"c@example.com","nickName":"C","avatar":"r"}`,
+			wantSub: "u2", wantEmail: "c@example.com", wantName: "C", wantPic: "r",
+		},
+		{
+			name: "data envelope", body: `{"code":0,"data":{"id":"u3","email":"d@example.com","userName":"D"}}`,
+			wantSub: "u3", wantEmail: "d@example.com", wantName: "D",
+		},
+		{
+			name: "user envelope", body: `{"user":{"sub":"u4","email":"e@example.com"}}`,
+			wantSub: "u4", wantEmail: "e@example.com",
+		},
+		{name: "empty", body: `{}`},
+		{name: "null", body: `null`, wantErr: true},
+		{name: "malformed", body: `{`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseRdcloudUserInfo([]byte(tt.body))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected a parse error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got.subject() != tt.wantSub || got.emailAddr() != tt.wantEmail ||
+				got.displayName() != tt.wantName || got.avatarURL() != tt.wantPic {
+				t.Fatalf("got sub=%q email=%q name=%q pic=%q, want %q/%q/%q/%q",
+					got.subject(), got.emailAddr(), got.displayName(), got.avatarURL(),
+					tt.wantSub, tt.wantEmail, tt.wantName, tt.wantPic)
+			}
+		})
+	}
+}
+
+func TestRdcloudLoginSuccessfulExistingUser(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	setRdcloudTestEnv(t)
+	email := "rdcloud-login-success@example.com"
+	userID := dbfx.User(t, "Rdcloud OAuth User", email)
+	// Existing users can still sign in when new registrations are restricted.
+	h := newTestHandler(Config{AllowSignup: false, AllowedEmailDomains: []string{"company.com"}})
+	h.Queries = testHandler.Queries
+	requests := 0
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		requests++
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			if req.Form.Get("code") != "test-code" || req.Form.Get("redirect_uri") != "http://localhost/auth/rdcloud/callback" {
+				t.Fatalf("unexpected token exchange form: %v", req.Form)
+			}
+			return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token"}`), nil
+		case rdcloudTestUserinfoURL:
+			if req.Header.Get("Authorization") != "Bearer test-token" {
+				t.Fatal("userinfo request did not use the exchanged token")
+			}
+			return rdcloudResponse(req, http.StatusOK, `{"email":" RDCLOUD-LOGIN-SUCCESS@EXAMPLE.COM "}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud",
+		strings.NewReader(`{"code":"test-code","redirect_uri":"http://localhost/auth/rdcloud/callback"}`))
+	var got LoginResponse
+	resp := testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK).JSON(&got)
+	if requests != 2 || got.Token == "" || got.User.ID != userID || got.User.Email != email {
+		t.Fatalf("unexpected successful login: requests=%d, token present=%t, user=%+v", requests, got.Token != "", got.User)
+	}
+	var authCookie, csrfCookie *http.Cookie
+	for _, cookie := range resp.Result().Cookies() {
+		switch cookie.Name {
+		case auth.AuthCookieName:
+			authCookie = cookie
+		case auth.CSRFCookieName:
+			csrfCookie = cookie
+		}
+	}
+	if authCookie == nil || authCookie.Value != got.Token || csrfCookie == nil || csrfCookie.Value == "" {
+		t.Fatal("successful srdcloud login must return matching auth and CSRF cookies")
+	}
+
+	// Exercise the issued JWT through the same middleware that accepts browser sessions.
+	meReq := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+	meReq.AddCookie(authCookie)
+	protected := middleware.Auth(h.Queries, nil, nil)(http.HandlerFunc(h.GetMe))
+	var me UserResponse
+	testutil.Call(t, protected.ServeHTTP, meReq).Want(http.StatusOK).JSON(&me)
+	if me.ID != userID || me.Email != email {
+		t.Fatalf("srdcloud session resolved to the wrong user: %+v", me)
+	}
+
+	csrfReq := httptest.NewRequest(http.MethodPost, "/users/me", nil)
+	csrfReq.AddCookie(authCookie)
+	csrfReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	if !auth.ValidateCSRF(csrfReq) {
+		t.Fatal("srdcloud login cookies must allow authenticated browser writes")
+	}
+}
+
+// rdcloudIdentityTable reports whether migration 781 has been applied to the
+// test database, so the persistence tests skip on an older schema instead of
+// failing for an unrelated reason.
+func rdcloudIdentityTable(t *testing.T) bool {
+	t.Helper()
+	var exists bool
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT to_regclass('public.rdcloud_identity') IS NOT NULL`).Scan(&exists); err != nil {
+		t.Fatalf("probe rdcloud_identity: %v", err)
+	}
+	return exists
+}
+
+func TestRdcloudIdentityPersistsSealedTokens(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	if !rdcloudIdentityTable(t) {
+		t.Skip("migration 781 not applied")
+	}
+	setRdcloudTestEnv(t)
+	email := "rdcloud-identity-sealed@example.com"
+	userID := dbfx.User(t, "Rdcloud Identity User", email)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM rdcloud_identity WHERE user_id = $1`, userID)
+	})
+
+	key := bytes.Repeat([]byte{7}, 32)
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatalf("secretbox: %v", err)
+	}
+	h := newTestHandler(Config{AllowSignup: true})
+	h.Queries = testHandler.Queries
+	h.DB = testPool
+	h.RdcloudSecretBox = box
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK,
+				`{"access_token":"plain-access","refresh_token":"plain-refresh","expires_in":1800}`), nil
+		case rdcloudTestUserinfoURL:
+			return rdcloudResponse(req, http.StatusOK, `{"sub":"srd-1","email":"`+email+`"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK)
+
+	var subject, storedEmail string
+	var accessEnc, refreshEnc []byte
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT rdcloud_user_id, email, access_token_enc, refresh_token_enc
+		FROM rdcloud_identity WHERE user_id = $1`, userID).
+		Scan(&subject, &storedEmail, &accessEnc, &refreshEnc); err != nil {
+		t.Fatalf("read rdcloud_identity: %v", err)
+	}
+	if subject != "srd-1" || storedEmail != email {
+		t.Fatalf("identity binding = %q/%q, want srd-1/%s", subject, storedEmail, email)
+	}
+	for _, tc := range []struct {
+		name string
+		enc  []byte
+		want string
+	}{{"access", accessEnc, "plain-access"}, {"refresh", refreshEnc, "plain-refresh"}} {
+		if bytes.Contains(tc.enc, []byte(tc.want)) {
+			t.Fatalf("%s token was stored in plaintext", tc.name)
+		}
+		opened, err := box.Open(tc.enc)
+		if err != nil || string(opened) != tc.want {
+			t.Fatalf("%s token did not round-trip through the secretbox: %v", tc.name, err)
+		}
+	}
+
+	// A second sign-in upserts the same row rather than creating a duplicate.
+	req2 := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	testutil.Call(t, h.RdcloudLogin, req2).Want(http.StatusOK)
+	var rows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM rdcloud_identity WHERE user_id = $1`, userID).Scan(&rows); err != nil {
+		t.Fatalf("count rdcloud_identity: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("rdcloud_identity rows = %d, want 1 (upsert by user_id)", rows)
+	}
+}
+
+// Without an at-rest key the binding is still recorded, but the token columns
+// stay NULL: plaintext provider tokens must never reach the database.
+func TestRdcloudIdentityWithoutSecretBoxStoresNoTokens(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	if !rdcloudIdentityTable(t) {
+		t.Skip("migration 781 not applied")
+	}
+	setRdcloudTestEnv(t)
+	email := "rdcloud-identity-nokey@example.com"
+	userID := dbfx.User(t, "Rdcloud No Key User", email)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM rdcloud_identity WHERE user_id = $1`, userID)
+	})
+
+	h := newTestHandler(Config{AllowSignup: true})
+	h.Queries = testHandler.Queries
+	h.DB = testPool
+	h.RdcloudSecretBox = nil
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK, `{"access_token":"plain-access","refresh_token":"plain-refresh"}`), nil
+		case rdcloudTestUserinfoURL:
+			return rdcloudResponse(req, http.StatusOK, `{"sub":"srd-2","email":"`+email+`"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK)
+
+	var accessEnc, refreshEnc []byte
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT access_token_enc, refresh_token_enc FROM rdcloud_identity WHERE user_id = $1`, userID).
+		Scan(&accessEnc, &refreshEnc); err != nil {
+		t.Fatalf("read rdcloud_identity: %v", err)
+	}
+	if accessEnc != nil || refreshEnc != nil {
+		t.Fatal("provider tokens must not be persisted without an at-rest key")
+	}
+}
+
+// rdcloudIdentityFailDB passes every statement through to the real pool
+// EXCEPT the rdcloud_identity upsert, which it fails.
+type rdcloudIdentityFailDB struct{ inner db.DBTX }
+
+var errInjectedRdcloudIdentityWrite = errors.New("injected rdcloud identity write failure")
+
+func (f rdcloudIdentityFailDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "INTO rdcloud_identity") {
+		return pgconn.CommandTag{}, errInjectedRdcloudIdentityWrite
+	}
+	return f.inner.Exec(ctx, sql, args...)
+}
+
+func (f rdcloudIdentityFailDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return f.inner.Query(ctx, sql, args...)
+}
+
+func (f rdcloudIdentityFailDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return f.inner.QueryRow(ctx, sql, args...)
+}
+
+// A persistence failure is best effort: the user already authenticated, so the
+// session must still be issued.
+func TestRdcloudLoginSurvivesIdentityPersistenceFailure(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	setRdcloudTestEnv(t)
+	email := "rdcloud-persist-failure@example.com"
+	userID := dbfx.User(t, "Rdcloud Persist Failure", email)
+	h := newTestHandler(Config{AllowSignup: true})
+	h.Queries = testHandler.Queries
+	h.DB = rdcloudIdentityFailDB{inner: testPool}
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token"}`), nil
+		case rdcloudTestUserinfoURL:
+			return rdcloudResponse(req, http.StatusOK, `{"sub":"srd-3","email":"`+email+`"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	var got LoginResponse
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK).JSON(&got)
+	if got.Token == "" || got.User.ID != userID {
+		t.Fatalf("identity persistence failure must not block the session: %+v", got.User)
+	}
+}

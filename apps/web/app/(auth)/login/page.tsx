@@ -67,6 +67,8 @@ function LoginPageContent() {
   const qc = useQueryClient();
   const { t } = useT("auth");
   const googleClientId = useConfigStore((state) => state.googleClientId);
+  const rdcloudClientId = useConfigStore((state) => state.rdcloudClientId);
+  const rdcloudAuthUrl = useConfigStore((state) => state.rdcloudAuthUrl);
   const allowPrivateCliCallback = useConfigStore(
     (state) => state.allowPrivateCliCallback,
   );
@@ -277,6 +279,16 @@ function LoginPageContent() {
           ? {
               clientId: googleClientId,
               redirectUri: `${window.location.origin}/auth/callback`,
+              statePayload: googleStatePayload,
+            }
+          : undefined
+      }
+      rdcloud={
+        rdcloudClientId && rdcloudAuthUrl
+          ? {
+              clientId: rdcloudClientId,
+              authUrl: rdcloudAuthUrl,
+              redirectUri: `${window.location.origin}/auth/rdcloud/callback`,
               statePayload: googleStatePayload,
             }
           : undefined

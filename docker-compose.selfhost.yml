@@ -96,6 +96,14 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost:3000/auth/callback}
+      # srdcloud (研发云) unified-auth SSO. All four of CLIENT_ID / CLIENT_SECRET /
+      # TOKEN_URL / USERINFO_URL must be set or the sign-in button stays hidden.
+      RDCLOUD_CLIENT_ID: ${RDCLOUD_CLIENT_ID:-}
+      RDCLOUD_CLIENT_SECRET: ${RDCLOUD_CLIENT_SECRET:-}
+      RDCLOUD_AUTH_URL: ${RDCLOUD_AUTH_URL:-}
+      RDCLOUD_TOKEN_URL: ${RDCLOUD_TOKEN_URL:-}
+      RDCLOUD_USERINFO_URL: ${RDCLOUD_USERINFO_URL:-}
+      RDCLOUD_REDIRECT_URI: ${RDCLOUD_REDIRECT_URI:-http://localhost:3000/auth/rdcloud/callback}
       S3_BUCKET: ${S3_BUCKET:-}
       S3_REGION: ${S3_REGION:-us-west-2}
       AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL:-}
@@ -218,6 +226,9 @@ services:
       MULTICA_VCS_INTEGRATION_ENABLED: ${MULTICA_VCS_INTEGRATION_ENABLED:-true}
       # VCS integration at-rest encryption key for token-based providers
       MULTICA_VCS_SECRET_KEY: ${MULTICA_VCS_SECRET_KEY:-}
+      # srdcloud SSO at-rest key: seals the provider access/refresh tokens in
+      # rdcloud_identity. Unset = the binding is recorded with NULL token columns.
+      MULTICA_RDCLOUD_SECRET_KEY: ${MULTICA_RDCLOUD_SECRET_KEY:-}
       # Community theme store (Settings → Appearance → Manage). Always on; the
       # registry URL points it at another registry's index.json.
       MULTICA_THEME_REGISTRY_URL: ${MULTICA_THEME_REGISTRY_URL:-}

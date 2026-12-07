@@ -14,6 +14,12 @@ interface ConfigState {
   cdnSigned: boolean;
   allowSignup: boolean;
   googleClientId: string;
+  // srdcloud (研发云) unified-auth SSO. Empty on deployments that did not wire
+  // RDCLOUD_* env, which is what hides the sign-in button. Only the public
+  // half of the OAuth config is published; the client secret stays server-side.
+  rdcloudClientId: string;
+  rdcloudAuthUrl: string;
+  rdcloudRedirectUri: string;
   // Explicit self-host opt-in for RFC 1918 IPv4 CLI callback hosts. Defaults
   // to false so only loopback hosts (localhost, 127.0.0.1, [::1]) are accepted.
   allowPrivateCliCallback: boolean;
@@ -64,6 +70,9 @@ interface ConfigState {
   setAuthConfig: (config: {
     allowSignup: boolean;
     googleClientId?: string;
+    rdcloudClientId?: string;
+    rdcloudAuthUrl?: string;
+    rdcloudRedirectUri?: string;
     allowPrivateCliCallback?: boolean;
     workspaceCreationDisabled?: boolean;
     vcsIntegrationAvailable?: boolean;
@@ -91,6 +100,9 @@ export const configStore = createStore<ConfigState>((set) => ({
   cdnSigned: false,
   allowSignup: true,
   googleClientId: "",
+  rdcloudClientId: "",
+  rdcloudAuthUrl: "",
+  rdcloudRedirectUri: "",
   allowPrivateCliCallback: false,
   daemonServerUrl: "",
   daemonAppUrl: "",
@@ -112,6 +124,9 @@ export const configStore = createStore<ConfigState>((set) => ({
   setAuthConfig: ({
     allowSignup,
     googleClientId = "",
+    rdcloudClientId = "",
+    rdcloudAuthUrl = "",
+    rdcloudRedirectUri = "",
     allowPrivateCliCallback = false,
     workspaceCreationDisabled = false,
     vcsIntegrationAvailable = false,
@@ -119,6 +134,9 @@ export const configStore = createStore<ConfigState>((set) => ({
     set({
       allowSignup,
       googleClientId,
+      rdcloudClientId,
+      rdcloudAuthUrl,
+      rdcloudRedirectUri,
       allowPrivateCliCallback,
       workspaceCreationDisabled,
       vcsIntegrationAvailable,

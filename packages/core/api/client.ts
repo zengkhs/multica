@@ -1481,6 +1481,14 @@ export class ApiClient {
     });
   }
 
+  /** srdcloud (研发云) SSO — same authorization-code contract as Google. */
+  async rdcloudLogin(code: string, redirectUri: string): Promise<LoginResponse> {
+    return this.fetch("/auth/rdcloud", {
+      method: "POST",
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    });
+  }
+
   async logout(): Promise<void> {
     await this.fetch("/auth/logout", { method: "POST" });
   }
