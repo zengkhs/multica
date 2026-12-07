@@ -64,6 +64,8 @@ var typeGroups = map[string]string{
 	"app_action_requested":  "",
 	"app_action_reminder":   "",
 	"app_connect_requested": "",
+	// The srdcloud token lineage died; only a fresh sign-in restores it.
+	"rdcloud_auth_expired": "",
 }
 
 // legacyTypes are types earlier releases wrote and this server no longer

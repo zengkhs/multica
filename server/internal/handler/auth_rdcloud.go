@@ -31,6 +31,7 @@ import (
 //	RDCLOUD_AUTH_URL       browser authorize endpoint (exposed via /api/config)
 //	RDCLOUD_TOKEN_URL      authorization-code → token endpoint
 //	RDCLOUD_USERINFO_URL   access-token → profile endpoint
+//	RDCLOUD_REFRESH_URL    refresh-token → token endpoint (rdcloud_session.go)
 //	RDCLOUD_REDIRECT_URI   optional server-side default redirect URI
 //
 // Wire facts verified against the vendor's own desktop client (CodeFreeSpace
@@ -42,8 +43,10 @@ import (
 //   - token responses may be JSON, a JSON-encoded string, or form-encoded,
 //     and may spell tokens x_cf_token / x_cf_refresh_token with
 //     x_cf_token_expires_in (seconds);
-//   - the desktop refreshes with grant_type=refresh_x_cf_token (not needed
-//     here: Multica sessions do not outlive the provider access token);
+//   - the desktop refreshes with grant_type=refresh_x_cf_token against a
+//     SEPARATE endpoint (RDCLOUD_REFRESH_URL); the server-side keep-alive
+//     loop lives in rdcloud_session.go — Multica sessions outlive the
+//     provider access token, and the server owns the single token lineage;
 //   - the login-stage profile call presents the OAuth access token as a plain
 //     Bearer credential; the signed X-Cf-* business headers only apply after
 //     the vendor's business-token handshake, which Multica does not perform.
@@ -511,9 +514,12 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 
 // persistRdcloudIdentity upserts the user's srdcloud binding. Provider tokens
 // are sealed with RdcloudSecretBox; when no at-rest key is configured the
-// token columns stay NULL — plaintext tokens are never written. A subject
-// already bound to a different Multica user violates the rdcloud_user_id
-// unique constraint; that is logged and skipped, never merged silently.
+// token columns stay NULL — plaintext tokens are never written. A fresh
+// sign-in always resets the lifecycle to 'active' with a new keep-alive
+// clock: it establishes a NEW token lineage, superseding any expired one.
+// A subject already bound to a different Multica user violates the
+// rdcloud_user_id unique constraint; that is logged and skipped, never
+// merged silently.
 func (h *Handler) persistRdcloudIdentity(ctx context.Context, user db.User, profile *rdcloudUserInfo, tok *rdcloudTokenResponse) {
 	if h.DB == nil {
 		return
@@ -552,14 +558,16 @@ func (h *Handler) persistRdcloudIdentity(ctx context.Context, user db.User, prof
 	}
 
 	_, err := h.DB.Exec(ctx, `
-		INSERT INTO rdcloud_identity (user_id, rdcloud_user_id, email, access_token_enc, refresh_token_enc, token_expires_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now())
+		INSERT INTO rdcloud_identity (user_id, rdcloud_user_id, email, access_token_enc, refresh_token_enc, token_expires_at, status, last_refresh_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, 'active', now(), now())
 		ON CONFLICT (user_id) DO UPDATE SET
 			rdcloud_user_id = EXCLUDED.rdcloud_user_id,
 			email = EXCLUDED.email,
 			access_token_enc = EXCLUDED.access_token_enc,
 			refresh_token_enc = EXCLUDED.refresh_token_enc,
 			token_expires_at = EXCLUDED.token_expires_at,
+			status = 'active',
+			last_refresh_at = now(),
 			updated_at = now()`,
 		user.ID, subject, user.Email, accessEnc, refreshEnc, expiresAt)
 	if err != nil {

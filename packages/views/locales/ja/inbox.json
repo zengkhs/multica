@@ -117,7 +117,8 @@
     "app_action_result": "アプリ操作の結果",
     "doc_comment": "ドキュメントへの新しいコメント",
     "doc_mentioned": "ドキュメントでメンションされました",
-    "blockers_done": "待機中のタスクが終了しました"
+    "blockers_done": "待機中のタスクが終了しました",
+    "rdcloud_auth_expired": "srdcloud ログインの有効期限切れ"
   },
   "labels": {
     "set_status_to": "ステータスを変更:",

@@ -119,7 +119,8 @@
     "app_action_result": "App action result",
     "doc_comment": "New comment on a doc",
     "doc_mentioned": "Mentioned in a doc",
-    "blockers_done": "Waiting tasks ended"
+    "blockers_done": "Waiting tasks ended",
+    "rdcloud_auth_expired": "srdcloud sign-in expired"
   },
   "labels": {
     "set_status_to": "Set status to",

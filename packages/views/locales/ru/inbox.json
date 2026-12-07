@@ -123,7 +123,8 @@
     "app_action_result": "Результат действия приложения",
     "doc_comment": "Новый комментарий в документе",
     "doc_mentioned": "Вас упомянули в документе",
-    "blockers_done": "Ожидаемые задачи завершены"
+    "blockers_done": "Ожидаемые задачи завершены",
+    "rdcloud_auth_expired": "Сессия srdcloud истекла"
   },
   "labels": {
     "set_status_to": "Установлен статус",

@@ -103,6 +103,9 @@ services:
       RDCLOUD_AUTH_URL: ${RDCLOUD_AUTH_URL:-}
       RDCLOUD_TOKEN_URL: ${RDCLOUD_TOKEN_URL:-}
       RDCLOUD_USERINFO_URL: ${RDCLOUD_USERINFO_URL:-}
+      # Central token keep-alive endpoint (grant_type=refresh_x_cf_token).
+      # Empty = the refresher stays disabled; stored tokens simply lapse.
+      RDCLOUD_REFRESH_URL: ${RDCLOUD_REFRESH_URL:-}
       RDCLOUD_REDIRECT_URI: ${RDCLOUD_REDIRECT_URI:-http://localhost:3000/auth/rdcloud/callback}
       S3_BUCKET: ${S3_BUCKET:-}
       S3_REGION: ${S3_REGION:-us-west-2}

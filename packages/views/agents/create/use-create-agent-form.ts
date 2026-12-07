@@ -17,7 +17,9 @@ import {
 } from "@multica/core/agents";
 import { useAuthStore } from "@multica/core/auth";
 import { useWorkspaceId } from "@multica/core/hooks";
+import { useRdcloudStatus } from "@multica/core/rdcloud";
 import { isRuntimeUsableForUser, runtimeListOptions } from "@multica/core/runtimes";
+import { pickDefaultRuntime } from "@multica/core/runtimes/preferred";
 import type {
   MemberWithUser,
   RuntimeDevice,
@@ -37,6 +39,9 @@ interface CreateAgentForm {
   runtimesSettled: boolean;
   /** Online runtimes this member is allowed to execute on. */
   usableRuntimes: RuntimeDevice[];
+  /** The runtime a fresh draft defaults to: codefree-o when the user has an
+   *  active srdcloud binding, else the first usable one. Empty when none. */
+  defaultRuntimeId: string;
   selectedRuntime: RuntimeDevice | null;
   members: MemberWithUser[];
   workspaceSkills: SkillSummary[];
@@ -120,6 +125,17 @@ export function useCreateAgentForm(options?: {
       ),
     [currentUserId, runtimes],
   );
+  // Prefer the srdcloud codefree-o runtime only for a user whose central
+  // token lineage is active. Absent/expired bindings and deployments without
+  // srdcloud fall back to the plain list order, so the default never points at
+  // a runtime the user cannot actually run on.
+  const { data: rdcloudStatus } = useRdcloudStatus();
+  const preferCodefreeO = rdcloudStatus?.bound === true && rdcloudStatus.status === "active";
+  const defaultRuntime = useMemo(
+    () => pickDefaultRuntime(usableRuntimes, preferCodefreeO),
+    [usableRuntimes, preferCodefreeO],
+  );
+  const defaultRuntimeId = defaultRuntime?.id ?? "";
   const selectedRuntime =
     runtimes.find((runtime) => runtime.id === draft.runtimeId) ?? null;
 
@@ -137,10 +153,10 @@ export function useCreateAgentForm(options?: {
   const fallbackToFirstUsable = seed.fallbackToFirstUsable !== false;
   useEffect(() => {
     if (draft.runtimeId || !seedReady) return;
-    const next = seedRuntimeId || (fallbackToFirstUsable ? usableRuntimes[0]?.id : "") || "";
+    const next = seedRuntimeId || (fallbackToFirstUsable ? defaultRuntimeId : "") || "";
     if (!next) return;
     setDraft((current) => ({ ...current, runtimeId: next }));
-  }, [draft.runtimeId, seedReady, seedRuntimeId, fallbackToFirstUsable, usableRuntimes]);
+  }, [draft.runtimeId, seedReady, seedRuntimeId, fallbackToFirstUsable, defaultRuntimeId]);
 
   const accessInvalid =
     draft.permissionScope === "members" &&
@@ -162,6 +178,7 @@ export function useCreateAgentForm(options?: {
     runtimesLoading,
     runtimesSettled: runtimesLoaded || runtimesFailed,
     usableRuntimes,
+    defaultRuntimeId,
     selectedRuntime,
     members,
     workspaceSkills,

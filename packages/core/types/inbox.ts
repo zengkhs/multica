@@ -52,7 +52,11 @@ export type InboxItemType =
   | "app_action_requested"
   | "app_action_reminder"
   | "app_connect_requested"
-  | "app_action_result";
+  | "app_action_result"
+  // The server could no longer refresh the recipient's srdcloud (研发云)
+  // token lineage; only a fresh srdcloud sign-in restores it. Issue-less:
+  // details carry reason ("refresh_rejected").
+  | "rdcloud_auth_expired";
 
 /**
  * One workspace's unread inbox count in the cross-workspace summary

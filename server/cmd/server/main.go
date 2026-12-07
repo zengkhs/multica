@@ -787,6 +787,9 @@ func main() {
 	// work, so there is no separate queue TTL to tune: a busy runtime keeps its
 	// backlog, and a departed one retires everything it owned at once.
 	go h.RunQoderConnections(sweepCtx, pool, "http://localhost:"+port)
+	// Central srdcloud token keep-alive: the server is the single refresh
+	// authority for every bound account (see rdcloud_session.go).
+	go h.RunRdcloudTokenRefresher(sweepCtx, pool)
 	go runRuntimeSweeper(sweepCtx, queries, liveness, taskSvc, bus, runtimeReconnectGrace)
 	if telemetryWorker != nil {
 		go telemetryWorker.Run(sweepCtx)

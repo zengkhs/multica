@@ -119,7 +119,8 @@
     "app_action_result": "Résultat d'action d'app",
     "doc_comment": "Nouveau commentaire sur un document",
     "doc_mentioned": "Mentionné dans un document",
-    "blockers_done": "Les tâches attendues sont terminées"
+    "blockers_done": "Les tâches attendues sont terminées",
+    "rdcloud_auth_expired": "Session srdcloud expirée"
   },
   "labels": {
     "set_status_to": "Statut défini sur",

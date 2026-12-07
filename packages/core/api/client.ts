@@ -711,6 +711,17 @@ export interface LoginResponse {
   user: User;
 }
 
+/** srdcloud (研发云) token lifecycle state for the signed-in user. `bound` is
+ *  false when the user never signed in through srdcloud (or the deployment has
+ *  no at-rest key, so no tokens were stored). `status` is "active" while the
+ *  central refresher keeps the lineage alive, "expired" once the provider
+ *  rejects the refresh — the only state that needs a fresh sign-in. */
+export interface RdcloudStatus {
+  bound: boolean;
+  status?: "active" | "expired";
+  expires_at?: string;
+}
+
 /** Response header carrying the plan's enforced dashboard history limit. */
 export const DASHBOARD_HISTORY_LIMIT_HEADER = "X-Dashboard-History-Limit-Days";
 
@@ -1496,6 +1507,12 @@ export class ApiClient {
         ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
     });
+  }
+
+  /** srdcloud token lifecycle — read-only view of the central refresher's
+   *  state for the signed-in user. Never triggers a refresh itself. */
+  async rdcloudStatus(): Promise<RdcloudStatus> {
+    return this.fetch("/api/rdcloud/status", { method: "GET" });
   }
 
   async logout(): Promise<void> {

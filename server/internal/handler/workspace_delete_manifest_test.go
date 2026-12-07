@@ -140,6 +140,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"project_subscriber":                 workspaceDelete,
 	"project_resource":                   workspaceDelete,
 	"quick_action":                       workspaceDelete,
+	"rdcloud_identity":                   workspaceDeleteKeep, // user-scoped srdcloud token binding, no workspace_id; the central refresher owns its lifecycle
 	"runtime_profile":                    workspaceDelete,
 	"schema_migrations":                  workspaceDeleteKeep,
 	"search_index_change":                workspaceDelete,

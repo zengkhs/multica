@@ -38,6 +38,7 @@ vi.mock("./use-create-agent-form", () => ({
     runtimesLoading: false,
     runtimesSettled: true,
     usableRuntimes: [],
+    defaultRuntimeId: "",
     selectedRuntime: null,
     members: [],
     currentUserId: "user-1",

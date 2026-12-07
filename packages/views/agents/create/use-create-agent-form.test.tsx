@@ -14,7 +14,7 @@ import {
   type StoredAgentDraft,
 } from "@multica/core/agents";
 import { EMPTY_SKILL_SUMMARY } from "@multica/core/api/schemas";
-import type { Agent, SkillSummary } from "@multica/core/types";
+import type { Agent, RuntimeDevice, SkillSummary } from "@multica/core/types";
 import { workspaceKeys } from "@multica/core/workspace/queries";
 import { useBuilderDraftSync } from "./use-builder-draft-sync";
 import { useCreateAgentForm } from "./use-create-agent-form";
@@ -27,6 +27,13 @@ const api = vi.hoisted(() => ({
   saveAgentBuilderDraft: vi.fn(),
 }));
 const workspace = vi.hoisted(() => ({ id: "ws-1" }));
+const rdcloud = vi.hoisted(() => ({
+  status: undefined as { bound: boolean; status?: "active" | "expired" } | undefined,
+}));
+
+vi.mock("@multica/core/rdcloud", () => ({
+  useRdcloudStatus: () => ({ data: rdcloud.status }),
+}));
 
 vi.mock("@multica/core/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("@multica/core/api")>(),
@@ -61,6 +68,7 @@ describe("useCreateAgentForm skill reconciliation", () => {
 
   beforeEach(() => {
     workspace.id = "ws-1";
+    rdcloud.status = undefined;
     qc = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
@@ -294,5 +302,106 @@ describe("useCreateAgentForm skill reconciliation", () => {
 
     await act(async () => resolveSkills([{ ...skill, workspace_id: "ws-2" }]));
     await waitFor(() => expect([...result.current.draft.skillIds]).toEqual([skill.id]));
+  });
+});
+
+describe("useCreateAgentForm runtime default", () => {
+  let qc: QueryClient;
+
+  function Wrapper({ children }: { children: ReactNode }) {
+    return <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+  }
+
+  function makeRuntime(overrides: Partial<RuntimeDevice> = {}): RuntimeDevice {
+    return {
+      id: "rt-claude",
+      workspace_id: "ws-1",
+      daemon_id: "daemon-1",
+      name: "Claude (dev)",
+      runtime_mode: "local",
+      provider: "claude",
+      launch_header: "",
+      status: "online",
+      device_info: "dev",
+      metadata: {},
+      owner_id: "user-1",
+      visibility: "public",
+      last_seen_at: null,
+      created_at: "",
+      updated_at: "",
+      ...overrides,
+    };
+  }
+
+  const claude = makeRuntime();
+  const codefreeo = makeRuntime({ id: "rt-codefree", provider: "codefreeo", name: "CodeFree-O" });
+
+  beforeEach(() => {
+    workspace.id = "ws-1";
+    rdcloud.status = undefined;
+    qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    vi.clearAllMocks();
+    api.listRuntimes.mockResolvedValue([claude, codefreeo]);
+    api.listMembers.mockResolvedValue([]);
+    api.listSkills.mockResolvedValue([]);
+    api.saveAgentBuilderDraft.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    cleanup();
+    qc.clear();
+    useManualAgentDraftStore.getState().clearDraft();
+  });
+
+  it("seeds a fresh draft with codefree-o when the srdcloud binding is active", async () => {
+    rdcloud.status = { bound: true, status: "active" };
+    const { result } = renderHook(() => useCreateAgentForm(), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.draft.runtimeId).toBe("rt-codefree"));
+    expect(result.current.defaultRuntimeId).toBe("rt-codefree");
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["unbound", { bound: false }],
+    ["expired", { bound: true, status: "expired" as const }],
+  ])("keeps the plain list order when the binding is %s", async (_label, status) => {
+    rdcloud.status = status;
+    const { result } = renderHook(() => useCreateAgentForm(), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.draft.runtimeId).toBe("rt-claude"));
+    expect(result.current.defaultRuntimeId).toBe("rt-claude");
+  });
+
+  it("falls back to list order when no codefree-o runtime is usable", async () => {
+    rdcloud.status = { bound: true, status: "active" };
+    api.listRuntimes.mockResolvedValue([claude, { ...codefreeo, status: "offline" }]);
+    const { result } = renderHook(() => useCreateAgentForm(), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.draft.runtimeId).toBe("rt-claude"));
+    expect(result.current.defaultRuntimeId).toBe("rt-claude");
+  });
+
+  it("never overrides an authoritative runtime seed", async () => {
+    rdcloud.status = { bound: true, status: "active" };
+    const { result } = renderHook(
+      () => useCreateAgentForm({ runtimeSeed: { ready: true, runtimeId: "rt-claude" } }),
+      { wrapper: Wrapper },
+    );
+    await waitFor(() => expect(result.current.runtimesSettled).toBe(true));
+    expect(result.current.draft.runtimeId).toBe("rt-claude");
+  });
+
+  it("seeds nothing while the caller forbids the list-order fallback", async () => {
+    rdcloud.status = { bound: true, status: "active" };
+    const { result } = renderHook(
+      () => useCreateAgentForm({
+        runtimeSeed: { ready: true, runtimeId: "", fallbackToFirstUsable: false },
+      }),
+      { wrapper: Wrapper },
+    );
+    await waitFor(() => expect(result.current.runtimesSettled).toBe(true));
+    expect(result.current.draft.runtimeId).toBe("");
+    // The preference still answers for callers that DO allow the fallback.
+    expect(result.current.defaultRuntimeId).toBe("rt-codefree");
   });
 });

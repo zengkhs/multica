@@ -117,7 +117,8 @@
     "app_action_result": "应用操作结果",
     "doc_comment": "文档有新评论",
     "doc_mentioned": "在文档中提到了你",
-    "blockers_done": "等待的任务已结束"
+    "blockers_done": "等待的任务已结束",
+    "rdcloud_auth_expired": "研发云登录已过期"
   },
   "labels": {
     "set_status_to": "状态设为",

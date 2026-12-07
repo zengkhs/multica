@@ -93,7 +93,7 @@ export function ManualCreateAgentPage() {
     runtimesSettled: form.runtimesSettled,
     runtimes: form.runtimes,
     currentUserId: form.currentUserId,
-    fallbackRuntimeId: form.usableRuntimes[0]?.id ?? "",
+    fallbackRuntimeId: form.defaultRuntimeId,
     nameSuffix: t(($) => $.create_dialog.duplicate_copy_suffix),
     canAddInvocationMembers: invocationMembers.isPending ? null : invocationMembers.canAdd,
     onSeed: (duplicated, runtimeReset) => {

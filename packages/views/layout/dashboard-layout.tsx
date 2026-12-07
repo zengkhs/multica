@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { SidebarProvider } from "@multica/ui/components/ui/sidebar";
 import { WorkspaceTrialNotices } from "../billing/trial-notices";
+import { RdcloudSessionBanner } from "../rdcloud/session-banner";
 import { AppearanceSync } from "../common/appearance-sync";
 import { ModalRegistry } from "../modals/registry";
 import { SourceBackfillModal } from "../onboarding";
@@ -73,6 +74,7 @@ export function DashboardLayout({
                 <AppShellCard>
                   <NavigationProgress />
                   <WorkspaceTrialNotices />
+                  <RdcloudSessionBanner />
                   {children}
                   <ModalRegistry />
                   <SourceBackfillModal />

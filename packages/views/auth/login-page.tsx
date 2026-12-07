@@ -34,7 +34,7 @@ import {
   createGoogleOAuthState,
   type GoogleOAuthStateMetadata,
 } from "./google-oauth-state";
-import { createPkcePair } from "./pkce";
+import { startRdcloudLogin } from "./rdcloud-login";
 
 export { validateCliCallback, formatCliCallbackHost, redirectToCliCallback };
 
@@ -305,35 +305,14 @@ export function LoginPage({
 
   const handleRdcloudLogin = async () => {
     if (!rdcloud) return;
-    // PKCE S256 mirrors the vendor desktop client. The verifier stays in the
-    // single-use sessionStorage state record; only its challenge travels in
-    // the authorize URL. The vendor is not OIDC, so no scope is sent — the
-    // desktop authorize leg omits it too.
-    let pkce;
-    try {
-      pkce = await createPkcePair();
-    } catch {
+    // Shared with the expired-session banner: PKCE S256 + single-use CSRF
+    // state, no scope (the vendor is not OIDC). See rdcloud-login.ts.
+    const started = await startRdcloudLogin(rdcloud, rdcloud.statePayload);
+    if (!started) {
       // SubtleCrypto unavailable (non-secure context): fail visibly instead
       // of redirecting into a flow the callback cannot complete.
       setError(t(($) => $.web.callback.login_failed));
-      return;
     }
-    // Same CSRF state mechanism as Google: only the opaque random token travels
-    // in the OAuth `state` parameter; the flow metadata stays in sessionStorage.
-    const state = createGoogleOAuthState({
-      ...rdcloud.statePayload,
-      codeVerifier: pkce.verifier,
-    });
-    const params = new URLSearchParams({
-      client_id: rdcloud.clientId,
-      redirect_uri: rdcloud.redirectUri,
-      response_type: "code",
-      state,
-      code_challenge: pkce.challenge,
-      code_challenge_method: "S256",
-    });
-    // eslint-disable-next-line no-restricted-syntax -- web OAuth redirect to the operator-configured unified-auth endpoint
-    window.location.href = `${rdcloud.authUrl}${rdcloud.authUrl.includes("?") ? "&" : "?"}${params}`;
   };
 
   // CLI confirm step
