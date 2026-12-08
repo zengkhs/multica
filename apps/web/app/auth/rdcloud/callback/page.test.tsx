@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { configStore } from "@multica/core/config";
 import { paths } from "@multica/core/paths";
@@ -135,6 +135,7 @@ describe("RdcloudCallbackPage", () => {
     configStore.setState({
       configStatus: "ready",
       allowPrivateCliCallback: false,
+      rdcloudRedirectUri: "",
     });
     Array.from(mockSearchParams.keys()).forEach((k) =>
       mockSearchParams.delete(k),
@@ -183,6 +184,40 @@ describe("RdcloudCallbackPage", () => {
     expect(mockLoginWithGoogle).not.toHaveBeenCalled();
     const { api: mockedApi } = await import("@multica/core/api");
     expect(mockedApi.googleLogin).not.toHaveBeenCalled();
+  });
+
+  it("exchanges against the configured vendor relay redirect_uri", async () => {
+    // The authorize leg used the vendor's registered relay URL; the token
+    // exchange must repeat it verbatim, not this route's own origin.
+    configStore.setState({
+      rdcloudRedirectUri:
+        "https://srdcloud.example.com/login/oauth-srdcloud-redirect",
+    });
+    renderCallback();
+
+    await waitFor(() => {
+      expect(mockLoginWithRdcloud).toHaveBeenCalledWith(
+        "test-code",
+        "https://srdcloud.example.com/login/oauth-srdcloud-redirect",
+      );
+    });
+  });
+
+  it("waits for the config before exchanging the code", async () => {
+    configStore.setState({ configStatus: "loading" });
+    renderCallback();
+    // The code must not burn while the relay redirect_uri is still unknown.
+    expect(mockLoginWithRdcloud).not.toHaveBeenCalled();
+
+    act(() => {
+      configStore.setState({ configStatus: "ready" });
+    });
+    await waitFor(() => {
+      expect(mockLoginWithRdcloud).toHaveBeenCalledWith(
+        "test-code",
+        expect.stringContaining("/auth/rdcloud/callback"),
+      );
+    });
   });
 
   it("replays the PKCE verifier bound to the OAuth state", async () => {

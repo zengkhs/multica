@@ -2,6 +2,7 @@
 
 import { Suspense, useMemo } from "react";
 import { useAuthStore } from "@multica/core/auth";
+import { configStore } from "@multica/core/config";
 import { api } from "@multica/core/api";
 import {
   OAuthCallbackContent,
@@ -22,6 +23,22 @@ function RdcloudCallback() {
       variant: "rdcloud",
       callbackPath: "/auth/rdcloud/callback",
       label: "srdcloud",
+      // The authorize leg sent the operator-configured vendor relay URL as
+      // redirect_uri; the token exchange must repeat it verbatim. Older
+      // servers that omit the field fall back to this route's own origin.
+      resolveRedirectUri: () => {
+        const config = configStore.getState();
+        if (
+          config.configStatus === "idle" ||
+          config.configStatus === "loading"
+        ) {
+          return null;
+        }
+        return (
+          config.rdcloudRedirectUri ||
+          `${window.location.origin}/auth/rdcloud/callback`
+        );
+      },
       loginWithProvider: loginWithRdcloud,
       exchangeCode: (code, redirectUri, codeVerifier) => {
         // Keep the two-argument contract when no PKCE verifier is bound.

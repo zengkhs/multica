@@ -69,6 +69,7 @@ function LoginPageContent() {
   const googleClientId = useConfigStore((state) => state.googleClientId);
   const rdcloudClientId = useConfigStore((state) => state.rdcloudClientId);
   const rdcloudAuthUrl = useConfigStore((state) => state.rdcloudAuthUrl);
+  const rdcloudRedirectUri = useConfigStore((state) => state.rdcloudRedirectUri);
   const allowPrivateCliCallback = useConfigStore(
     (state) => state.allowPrivateCliCallback,
   );
@@ -284,11 +285,13 @@ function LoginPageContent() {
           : undefined
       }
       rdcloud={
-        rdcloudClientId && rdcloudAuthUrl
+        rdcloudClientId && rdcloudAuthUrl && rdcloudRedirectUri
           ? {
               clientId: rdcloudClientId,
               authUrl: rdcloudAuthUrl,
-              redirectUri: `${window.location.origin}/auth/rdcloud/callback`,
+              // The vendor's registered relay URL, not this app's callback:
+              // startRdcloudLogin embeds the real callback inside `state`.
+              redirectUri: rdcloudRedirectUri,
               statePayload: googleStatePayload,
             }
           : undefined

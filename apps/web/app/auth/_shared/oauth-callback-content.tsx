@@ -45,8 +45,14 @@ const authLogger = createLogger("auth.callback");
 export interface OAuthCallbackProvider {
   /** Selects the provider-specific wording for shared error codes. */
   variant: "google" | "rdcloud";
-  /** Route path this callback is served at; becomes the OAuth redirect_uri. */
+  /** Route path this callback is served at; becomes the OAuth redirect_uri
+   *  unless the provider supplies resolveRedirectUri. */
   callbackPath: string;
+  /** Resolves the redirect_uri the authorize leg actually used. srdcloud's
+   *  registered redirect_uri is the vendor relay page, not this route, and
+   *  the token exchange must repeat it verbatim. `null` means the config is
+   *  still loading — the effect retries when configStatus changes. */
+  resolveRedirectUri?: () => string | null;
   /** Provider name used in log messages. */
   label: string;
   /** Browser-session login (normal web flow). */
@@ -146,6 +152,13 @@ export function OAuthCallbackContent({
       return;
     }
 
+    // Resolve the authorize leg's redirect_uri before marking the code as
+    // exchanged: a null (config still loading) must retry, not burn the code.
+    const redirectUri = provider.resolveRedirectUri
+      ? provider.resolveRedirectUri()
+      : `${window.location.origin}${provider.callbackPath}`;
+    if (redirectUri === null) return;
+
     exchangedCodeRef.current = code;
 
     const oauthState = consumeGoogleOAuthState(stateParam);
@@ -177,8 +190,6 @@ export function OAuthCallbackContent({
       setError({ kind: "invalid_cli_callback" });
       return;
     }
-
-    const redirectUri = `${window.location.origin}${provider.callbackPath}`;
 
     if (cliCallback) {
       // CLI login flow: exchange the code for a JWT, then require explicit

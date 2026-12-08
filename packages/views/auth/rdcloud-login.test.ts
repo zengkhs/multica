@@ -11,7 +11,7 @@ import { startRdcloudLogin, type RdcloudAuthorizeConfig } from "./rdcloud-login"
 const config: RdcloudAuthorizeConfig = {
   clientId: "multica-web",
   authUrl: "https://srdcloud.example.com/login/oauth/authorize",
-  redirectUri: "https://multica.example.com/auth/callback",
+  redirectUri: "https://srdcloud.example.com/login/oauth-srdcloud-redirect",
 };
 
 beforeEach(() => {
@@ -28,9 +28,18 @@ beforeEach(() => {
   Object.defineProperty(window, "location", {
     configurable: true,
     writable: true,
-    value: { href: "http://localhost:3000/login" },
+    value: { href: "http://localhost:3000/login", origin: "http://localhost:3000" },
   });
 });
+
+/** The vendor relay carries the real callback base64-encoded inside `state`;
+ *  the CSRF token rides as the callback's own query parameter. */
+function decodeRelayState(): { callbackUrl: string; csrfState: string } {
+  const blob = new URL(window.location.href).searchParams.get("state")!;
+  const callbackUrl = Buffer.from(blob, "base64").toString("utf8");
+  const csrfState = new URL(callbackUrl).searchParams.get("state")!;
+  return { callbackUrl, csrfState };
+}
 
 async function s256(verifier: string): Promise<string> {
   return Buffer.from(
@@ -39,22 +48,28 @@ async function s256(verifier: string): Promise<string> {
 }
 
 describe("startRdcloudLogin", () => {
-  it("redirects with PKCE S256, an opaque state and no scope", async () => {
+  it("redirects with PKCE S256, a relay-encoded state and no scope", async () => {
     expect(await startRdcloudLogin(config)).toBe(true);
 
     const url = new URL(window.location.href);
     expect(`${url.origin}${url.pathname}`).toBe(config.authUrl);
     expect(url.searchParams.get("client_id")).toBe(config.clientId);
+    // The registered redirect_uri is the vendor relay, passed through verbatim.
     expect(url.searchParams.get("redirect_uri")).toBe(config.redirectUri);
     expect(url.searchParams.get("response_type")).toBe("code");
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
     // The vendor is not OIDC: the desktop authorize leg sends no scope.
     expect(url.searchParams.has("scope")).toBe(false);
 
+    // state = base64(callback URL carrying the single-use CSRF token).
+    const { callbackUrl, csrfState } = decodeRelayState();
+    expect(callbackUrl).toBe(
+      `http://localhost:3000/auth/rdcloud/callback?state=${csrfState}`,
+    );
+    expect(csrfState).toMatch(/^[0-9a-f]{48}$/);
+
     // Only the challenge travels; the verifier stays bound to the state record.
-    const state = url.searchParams.get("state");
-    expect(state).toMatch(/^[0-9a-f]{48}$/);
-    const stored = peekGoogleOAuthState(state);
+    const stored = peekGoogleOAuthState(csrfState);
     expect(stored?.codeVerifier).toMatch(/^[A-Za-z0-9\-_]{43}$/);
     expect(url.searchParams.get("code_challenge")).toBe(
       await s256(stored!.codeVerifier!),
@@ -66,11 +81,11 @@ describe("startRdcloudLogin", () => {
     const next = "/acme/issues?tab=open#top";
     expect(await startRdcloudLogin(config, { next })).toBe(true);
 
-    const state = new URL(window.location.href).searchParams.get("state");
-    expect(peekGoogleOAuthState(state)?.next).toBe(next);
+    const { csrfState } = decodeRelayState();
+    expect(peekGoogleOAuthState(csrfState)?.next).toBe(next);
     // Single use: the callback consumes it, a replay finds nothing.
-    expect(consumeGoogleOAuthState(state)?.next).toBe(next);
-    expect(consumeGoogleOAuthState(state)).toBeNull();
+    expect(consumeGoogleOAuthState(csrfState)?.next).toBe(next);
+    expect(consumeGoogleOAuthState(csrfState)).toBeNull();
   });
 
   it("appends parameters when the authorize URL already carries a query", async () => {

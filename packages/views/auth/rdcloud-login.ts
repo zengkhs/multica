@@ -5,12 +5,20 @@ import {
 import { createPkcePair } from "./pkce";
 
 /** The public half of the operator's srdcloud unified-auth config, as
- *  published by /api/config. The client secret never reaches the browser. */
+ *  published by /api/config. The client secret never reaches the browser.
+ *  `redirectUri` is the vendor's REGISTERED redirect target — the relay page
+ *  `/login/oauth-srdcloud-redirect` on the vendor origin, not this app's
+ *  callback route (the vendor rejects unregistered redirect_uri values). */
 export interface RdcloudAuthorizeConfig {
   clientId: string;
   authUrl: string;
   redirectUri: string;
 }
+
+/** Callback route of the srdcloud flow. The vendor relay redirects the
+ *  browser here after appending `code`; the CSRF state rides along as its
+ *  query parameter so the shared callback guard keeps working unchanged. */
+export const RDCLOUD_CALLBACK_PATH = "/auth/rdcloud/callback";
 
 /**
  * Start the srdcloud authorization-code redirect — shared by the login page
@@ -21,6 +29,12 @@ export interface RdcloudAuthorizeConfig {
  *   the authorize URL;
  * - the vendor is not OIDC, so no scope is sent (the desktop authorize leg
  *   omits it too);
+ * - the registered redirect_uri is the vendor's own relay page. The real
+ *   callback URL travels base64-encoded inside `state` (the vendor CLI and
+ *   desktop do the same); the relay appends `code` and redirects the browser
+ *   back. The CSRF token is embedded as the callback's own `state` query
+ *   parameter, so the first `state` the callback page reads is still the
+ *   single-use sessionStorage token;
  * - `metadata.next` binds the post-callback destination: the callback page
  *   already sanitizes and honors it, which is how the banner returns the user
  *   to the exact page they were on.
@@ -39,10 +53,12 @@ export async function startRdcloudLogin(
   } catch {
     return false;
   }
-  const state = createGoogleOAuthState({
+  const csrfState = createGoogleOAuthState({
     ...metadata,
     codeVerifier: pkce.verifier,
   });
+  const callbackUrl = `${window.location.origin}${RDCLOUD_CALLBACK_PATH}?state=${csrfState}`;
+  const state = btoa(callbackUrl);
   const params = new URLSearchParams({
     client_id: config.clientId,
     redirect_uri: config.redirectUri,
