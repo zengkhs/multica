@@ -40,6 +40,7 @@ func rdcloudResponse(req *http.Request, status int, body string) *http.Response 
 const (
 	rdcloudTestTokenURL    = "https://srdcloud.example.com/oauth2/token"
 	rdcloudTestUserinfoURL = "https://srdcloud.example.com/oauth2/userinfo"
+	rdcloudTestCfTokenURL  = "https://srdcloud.example.com/oauth2/cftoken"
 )
 
 // setRdcloudTestEnv configures the minimum viable deployment. Tests that
@@ -465,6 +466,11 @@ func TestParseRdcloudTokenResponse(t *testing.T) {
 		{name: "form url encoded values", body: `access_token=a%2Bb%2Fc&expires_in=45`, wantAccess: "a+b/c", wantExpires: 45},
 		{name: "json string wrapper", body: `"access_token=a&expires_in=30"`, wantAccess: "a", wantExpires: 30},
 		{name: "json string wrapper object", body: `"{\"access_token\":\"a\"}"`, wantAccess: "a"},
+		// The real /user cf-token bridge returns string-encoded seconds.
+		{name: "string expires", body: `{"access_token":"a","expires_in":"1800"}`, wantAccess: "a", wantExpires: 1800},
+		{name: "string xcf expires", body: `{"x_cf_token":"xa","x_cf_refresh_token":"xr","x_cf_token_expires_in":"900"}`, wantAccess: "xa", wantRefresh: "xr", wantExpires: 900},
+		{name: "empty string expires", body: `{"access_token":"a","expires_in":""}`, wantAccess: "a"},
+		{name: "null expires", body: `{"access_token":"a","expires_in":null}`, wantAccess: "a"},
 		{name: "form without token", body: `foo=bar`, wantAccess: ""},
 		{name: "form bad escape", body: `access_token=%zz`, wantErr: true},
 		{name: "empty body", body: ``, wantErr: true},
@@ -481,7 +487,7 @@ func TestParseRdcloudTokenResponse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			if got.AccessToken != tt.wantAccess || got.RefreshToken != tt.wantRefresh || got.ExpiresIn != tt.wantExpires {
+			if got.AccessToken != tt.wantAccess || got.RefreshToken != tt.wantRefresh || int64(got.ExpiresIn) != tt.wantExpires {
 				t.Fatalf("got %+v, want access=%q refresh=%q expires=%d", got, tt.wantAccess, tt.wantRefresh, tt.wantExpires)
 			}
 		})
@@ -518,6 +524,9 @@ func TestParseRdcloudUserInfo(t *testing.T) {
 			name: "user envelope", body: `{"user":{"sub":"u4","email":"e@example.com"}}`,
 			wantSub: "u4", wantEmail: "e@example.com",
 		},
+		{name: "userAccount email", body: `{"name":"U","userAccount":"u@example.com"}`, wantEmail: "u@example.com", wantName: "U"},
+		{name: "userEmail field", body: `{"userEmail":"v@example.com"}`, wantEmail: "v@example.com"},
+		{name: "userAccount not an email", body: `{"userAccount":"loginname"}`, wantName: "loginname"},
 		{name: "empty", body: `{}`},
 		{name: "null", body: `null`, wantErr: true},
 		{name: "malformed", body: `{`, wantErr: true},
@@ -873,5 +882,190 @@ func TestRdcloudLoginSurvivesIdentityPersistenceFailure(t *testing.T) {
 	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK).JSON(&got)
 	if got.Token == "" || got.User.ID != userID {
 		t.Fatalf("identity persistence failure must not block the session: %+v", got.User)
+	}
+}
+
+// The vendor's unified-auth token response carries uid + ori_session_id; both
+// must survive parsing in form and JSON shapes (and the camelCase fallbacks).
+func TestParseRdcloudTokenResponseVendorIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		body        string
+		wantUID     string
+		wantSession string
+	}{
+		{"form", `access_token=a&uid=365202&ori_session_id=sess-1`, "365202", "sess-1"},
+		{"json", `{"access_token":"a","uid":"365202","ori_session_id":"sess-1"}`, "365202", "sess-1"},
+		{"json alt spellings", `{"access_token":"a","userId":"u9","sessionId":"s9"}`, "u9", "s9"},
+		{"form without identity", `access_token=a`, "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseRdcloudTokenResponse([]byte(tt.body))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got.UID != tt.wantUID || got.SessionID != tt.wantSession {
+				t.Fatalf("uid=%q session=%q, want %q/%q", got.UID, got.SessionID, tt.wantUID, tt.wantSession)
+			}
+		})
+	}
+}
+
+// When the token response carries uid, the profile fetch must mirror the
+// desktop client's LEGACY auth: GET {userinfo}/{uid} with userId/sessionId/
+// projectId headers and NO Bearer credential and NO business signature.
+// DB-independent: the profile has no email, so the flow stops before any user
+// is created, but both provider requests still happen.
+func TestRdcloudLoginVendorLegacyProfileWire(t *testing.T) {
+	setRdcloudTestEnv(t)
+	h := newTestHandler(Config{})
+	requests := 0
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		requests++
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK,
+				`access_token=oauth-at&uid=365202&ori_session_id=sess-1`), nil
+		case rdcloudTestUserinfoURL + "/365202":
+			if req.Header.Get("Authorization") != "" {
+				t.Fatal("vendor legacy profile must NOT send a Bearer credential")
+			}
+			if got := req.Header.Get("userId"); got != "365202" {
+				t.Fatalf("userId header = %q, want 365202", got)
+			}
+			if got := req.Header.Get("sessionId"); got != "sess-1" {
+				t.Fatalf("sessionId header = %q, want sess-1", got)
+			}
+			if got := req.Header.Get("projectId"); got != "0" {
+				t.Fatalf("projectId header = %q, want 0", got)
+			}
+			return rdcloudResponse(req, http.StatusOK, `{"name":"No Email"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	var got struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest).JSON(&got)
+	if got.Code != "rdcloud_account_no_email" {
+		t.Fatalf("code = %q, want rdcloud_account_no_email", got.Code)
+	}
+	if requests != 2 {
+		t.Fatalf("requests = %d, want token exchange + legacy profile fetch", requests)
+	}
+}
+
+// With RDCLOUD_CF_TOKEN_URL configured, the handler bridges the OAuth access
+// token to the business pair via a Bearer call. The bridge runs before the
+// email gate, so a no-email profile still exercises it (DB-independent).
+func TestRdcloudLoginCfTokenBridgeWire(t *testing.T) {
+	setRdcloudTestEnv(t)
+	t.Setenv("RDCLOUD_CF_TOKEN_URL", rdcloudTestCfTokenURL)
+	h := newTestHandler(Config{})
+	requests := 0
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		requests++
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK,
+				`access_token=oauth-at&uid=365202&ori_session_id=sess-1`), nil
+		case rdcloudTestUserinfoURL + "/365202":
+			return rdcloudResponse(req, http.StatusOK, `{"name":"No Email"}`), nil
+		case rdcloudTestCfTokenURL:
+			if req.Header.Get("Authorization") != "Bearer oauth-at" {
+				t.Fatal("cf token bridge must present the OAuth access token as Bearer")
+			}
+			return rdcloudResponse(req, http.StatusOK,
+				`{"x_cf_token":"cf-at","x_cf_refresh_token":"cf-rt","x_cf_token_expires_in":"1800"}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusBadRequest)
+	if requests != 3 {
+		t.Fatalf("requests = %d, want token + profile + cf bridge", requests)
+	}
+}
+
+// End-to-end vendor legacy path: uid-keyed profile resolves the account by
+// userAccount (an email), the token uid becomes the bound subject, and the
+// bridged business lineage (x_cf_token / x_cf_refresh_token) is what gets
+// sealed at rest for the central refresher. The uid is synthetic (not the
+// operator's real account id): rdcloud_identity.rdcloud_user_id is UNIQUE,
+// and a real sign-in on a shared dev database would collide with the fixture.
+func TestRdcloudLoginVendorLegacySuccess(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	if !rdcloudIdentityTable(t) {
+		t.Skip("migration 781 not applied")
+	}
+	setRdcloudTestEnv(t)
+	t.Setenv("RDCLOUD_CF_TOKEN_URL", rdcloudTestCfTokenURL)
+	email := "rdcloud-legacy-success@example.com"
+	userID := dbfx.User(t, "rdcloud-legacy-success", email)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM rdcloud_identity WHERE user_id = $1`, userID)
+	})
+	key := bytes.Repeat([]byte{11}, 32)
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatalf("secretbox: %v", err)
+	}
+	h := newTestHandler(Config{AllowSignup: true})
+	h.Queries = testHandler.Queries
+	h.DB = testPool
+	h.RdcloudSecretBox = box
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK,
+				`access_token=oauth-at&uid=900365202&ori_session_id=sess-1`), nil
+		case rdcloudTestUserinfoURL + "/900365202":
+			if req.Header.Get("Authorization") != "" {
+				t.Fatal("legacy profile must not send Bearer")
+			}
+			return rdcloudResponse(req, http.StatusOK,
+				`{"name":"Legacy User","userAccount":"`+email+`"}`), nil
+		case rdcloudTestCfTokenURL:
+			return rdcloudResponse(req, http.StatusOK,
+				`{"x_cf_token":"cf-at","x_cf_refresh_token":"cf-rt","x_cf_token_expires_in":1800}`), nil
+		default:
+			t.Fatalf("unexpected srdcloud request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud", strings.NewReader(`{"code":"test-code"}`))
+	var got LoginResponse
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK).JSON(&got)
+	if got.User.ID != userID || got.User.Email != email {
+		t.Fatalf("legacy login resolved the wrong user: %+v", got.User)
+	}
+	var subject string
+	var accessEnc, refreshEnc []byte
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT rdcloud_user_id, access_token_enc, refresh_token_enc
+		FROM rdcloud_identity WHERE user_id = $1`, userID).
+		Scan(&subject, &accessEnc, &refreshEnc); err != nil {
+		t.Fatalf("read rdcloud_identity: %v", err)
+	}
+	if subject != "900365202" {
+		t.Fatalf("rdcloud_user_id = %q, want the token uid 900365202", subject)
+	}
+	for _, tc := range []struct {
+		name string
+		enc  []byte
+		want string
+	}{{"access", accessEnc, "cf-at"}, {"refresh", refreshEnc, "cf-rt"}} {
+		opened, err := box.Open(tc.enc)
+		if err != nil || string(opened) != tc.want {
+			t.Fatalf("%s token did not seal the bridged business lineage: %v", tc.name, err)
+		}
 	}
 }

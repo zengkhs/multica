@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -79,14 +81,57 @@ type RdcloudLoginRequest struct {
 // vendor's x_cf_* spellings side by side. Enterprise gateways sometimes wrap
 // the payload in a data/result envelope or return it form-encoded;
 // parseRdcloudTokenResponse accepts all of those.
+// rdcloudSeconds is a seconds count that unmarshals from both JSON numbers
+// and the vendor's string-encoded numbers: the real /user cf-token bridge
+// returns x_cf_token_expires_in as "1800" (string) while the OAuth token leg
+// returns a bare number. null / empty decode to 0 ("unknown").
+type rdcloudSeconds int64
+
+func (s *rdcloudSeconds) UnmarshalJSON(data []byte) error {
+	text := strings.TrimSpace(string(data))
+	if text == "" || text == "null" {
+		*s = 0
+		return nil
+	}
+	if strings.HasPrefix(text, "\"") {
+		var inner string
+		if err := json.Unmarshal(data, &inner); err != nil {
+			return err
+		}
+		text = strings.TrimSpace(inner)
+		if text == "" {
+			*s = 0
+			return nil
+		}
+	}
+	if v, err := strconv.ParseInt(text, 10, 64); err == nil {
+		*s = rdcloudSeconds(v)
+		return nil
+	}
+	v, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return fmt.Errorf("rdcloud seconds value %q is not a number", text)
+	}
+	*s = rdcloudSeconds(int64(v))
+	return nil
+}
+
 type rdcloudTokenResponse struct {
-	AccessToken     string `json:"access_token"`
-	RefreshToken    string `json:"refresh_token"`
-	TokenType       string `json:"token_type"`
-	ExpiresIn       int64  `json:"expires_in"`
-	XcfToken        string `json:"x_cf_token"`
-	XcfRefreshToken string `json:"x_cf_refresh_token"`
-	XcfExpiresIn    int64  `json:"x_cf_token_expires_in"`
+	AccessToken     string         `json:"access_token"`
+	RefreshToken    string         `json:"refresh_token"`
+	TokenType       string         `json:"token_type"`
+	ExpiresIn       rdcloudSeconds `json:"expires_in"`
+	XcfToken        string         `json:"x_cf_token"`
+	XcfRefreshToken string         `json:"x_cf_refresh_token"`
+	XcfExpiresIn    rdcloudSeconds `json:"x_cf_token_expires_in"`
+	// The vendor's unified-auth token response is form-encoded and carries the
+	// account id (uid) and the legacy session id (ori_session_id) alongside the
+	// OAuth access token. get-user-front is gated on uid and authenticates with
+	// userId/sessionId headers, so both must survive parsing.
+	UID          string `json:"uid"`
+	UserIDAlt    string `json:"userId"`
+	SessionID    string `json:"ori_session_id"`
+	SessionIDAlt string `json:"sessionId"`
 }
 
 // normalize folds the vendor spellings into the standard fields. The standard
@@ -102,6 +147,12 @@ func (t *rdcloudTokenResponse) normalize() {
 	}
 	if t.ExpiresIn == 0 {
 		t.ExpiresIn = t.XcfExpiresIn
+	}
+	if strings.TrimSpace(t.UID) == "" {
+		t.UID = t.UserIDAlt
+	}
+	if strings.TrimSpace(t.SessionID) == "" {
+		t.SessionID = t.SessionIDAlt
 	}
 }
 
@@ -177,9 +228,15 @@ func parseRdcloudTokenForm(payload string) (*rdcloudTokenResponse, error) {
 		TokenType:       vals.Get("token_type"),
 		XcfToken:        vals.Get("x_cf_token"),
 		XcfRefreshToken: vals.Get("x_cf_refresh_token"),
+		UID:             vals.Get("uid"),
+		UserIDAlt:       vals.Get("userId"),
+		SessionID:       vals.Get("ori_session_id"),
+		SessionIDAlt:    vals.Get("sessionId"),
 	}
-	tok.ExpiresIn, _ = strconv.ParseInt(strings.TrimSpace(vals.Get("expires_in")), 10, 64)
-	tok.XcfExpiresIn, _ = strconv.ParseInt(strings.TrimSpace(vals.Get("x_cf_token_expires_in")), 10, 64)
+	expiresIn, _ := strconv.ParseInt(strings.TrimSpace(vals.Get("expires_in")), 10, 64)
+	tok.ExpiresIn = rdcloudSeconds(expiresIn)
+	xcfExpiresIn, _ := strconv.ParseInt(strings.TrimSpace(vals.Get("x_cf_token_expires_in")), 10, 64)
+	tok.XcfExpiresIn = rdcloudSeconds(xcfExpiresIn)
 	tok.normalize()
 	return tok, nil
 }
@@ -215,6 +272,7 @@ type rdcloudUserInfo struct {
 	NickName    string `json:"nickName"`
 	UserName    string `json:"userName"`
 	UserAccount string `json:"userAccount"`
+	UserEmail   string `json:"userEmail"`
 	Picture     string `json:"picture"`
 	Avatar      string `json:"avatar"`
 	AvatarURL   string `json:"avatarUrl"`
@@ -230,10 +288,17 @@ func (u *rdcloudUserInfo) subject() string {
 }
 
 func (u *rdcloudUserInfo) emailAddr() string {
-	for _, v := range []string{u.Email, u.Mail} {
+	for _, v := range []string{u.Email, u.Mail, u.UserEmail} {
 		if strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
 		}
+	}
+	// The vendor's get-user-front exposes the login account in userAccount,
+	// which is an email address on this unified-auth deployment. Accept it as
+	// an email only when it actually looks like one, so a bare login name can
+	// never become a Multica identity by accident.
+	if strings.Contains(u.UserAccount, "@") {
+		return strings.TrimSpace(u.UserAccount)
 	}
 	return ""
 }
@@ -281,6 +346,109 @@ func parseRdcloudUserInfo(body []byte) (*rdcloudUserInfo, error) {
 		}
 	}
 	return &direct, nil
+}
+
+// rdcloudFieldNames extracts the top-level field NAMES present in a provider
+// response (JSON keys or form keys) for safe diagnostics. Values are never
+// returned: a token/profile body carries credentials and PII, so only the
+// shape is logged to confirm the unified-auth wire format from a real sign-in.
+func rdcloudFieldNames(body []byte) []string {
+	payload := strings.TrimSpace(string(body))
+	if strings.HasPrefix(payload, "\"") {
+		var inner string
+		if json.Unmarshal([]byte(payload), &inner) == nil {
+			payload = strings.TrimSpace(inner)
+		}
+	}
+	if strings.HasPrefix(payload, "{") {
+		var m map[string]json.RawMessage
+		if json.Unmarshal([]byte(payload), &m) == nil {
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			return keys
+		}
+		return nil
+	}
+	if vals, err := url.ParseQuery(payload); err == nil {
+		keys := make([]string, 0, len(vals))
+		for k := range vals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return keys
+	}
+	return nil
+}
+
+// fetchRdcloudVendorProfile mirrors the desktop client's legacy-auth profile
+// call: GET {userinfoURL}/{uid} with userId/sessionId/projectId headers, NO
+// Bearer credential and NO business signature. The vendor whitelists this
+// path as legacy auth (userId+sessionId); the signed X-Cf-* headers apply
+// only to business endpoints, not to the login-stage profile fetch.
+func (h *Handler) fetchRdcloudVendorProfile(ctx context.Context, userinfoURL, uid, sessionID string) ([]byte, int, error) {
+	endpoint := strings.TrimRight(userinfoURL, "/") + "/" + url.PathEscape(uid)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("userId", uid)
+	if sessionID != "" {
+		req.Header.Set("sessionId", sessionID)
+	}
+	req.Header.Set("projectId", "0")
+	resp, err := h.rdcloudHTTPClient().Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return body, resp.StatusCode, nil
+}
+
+// bridgeRdcloudCfToken exchanges the OAuth access token for the vendor's
+// business-token pair (x_cf_token / x_cf_refresh_token) through the legacy
+// /api/usercenterbackend/user endpoint (Bearer access token). The central
+// refresher rotates x_cf_refresh_token, so this is the lineage Multica seals
+// at rest. Best effort: any failure leaves the caller's tokens untouched.
+func (h *Handler) bridgeRdcloudCfToken(ctx context.Context, cfTokenURL, accessToken, uid, sessionID string) (*rdcloudTokenResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfTokenURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	if uid != "" {
+		req.Header.Set("userId", uid)
+	}
+	if sessionID != "" {
+		req.Header.Set("sessionId", sessionID)
+	}
+	resp, err := h.rdcloudHTTPClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("rdcloud cf token bridge returned status " + strconv.Itoa(resp.StatusCode))
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	tok, err := parseRdcloudTokenResponse(body)
+	if err != nil {
+		// Field names only — never values: the body carries credentials.
+		return nil, fmt.Errorf("%w (response fields: %v)", err, rdcloudFieldNames(body))
+	}
+	return tok, nil
 }
 
 func writeRdcloudLoginActionableError(w http.ResponseWriter, err error) bool {
@@ -393,39 +561,97 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fetch the user profile.
-	userInfoReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, userinfoURL, nil)
-	if err != nil {
-		slog.Error("failed to create rdcloud userinfo request", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	userInfoReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-	userInfoReq.Header.Set("Accept", "application/json")
+	// Safe diagnostics: record which FIELD NAMES the provider returned (never
+	// values) so the unified-auth wire shape can be confirmed from a real
+	// sign-in without leaking tokens or PII into logs.
+	slog.Info("rdcloud token response fields",
+		"fields", rdcloudFieldNames(tokenBody),
+		"has_uid", tok.UID != "", "has_session", tok.SessionID != "")
 
-	userInfoResp, err := h.rdcloudHTTPClient().Do(userInfoReq)
-	if err != nil {
-		slog.Error("rdcloud userinfo fetch failed", "error", err)
-		writeError(w, http.StatusBadGateway, "failed to fetch user info from srdcloud")
-		return
-	}
-	defer userInfoResp.Body.Close()
+	// Fetch the user profile. The vendor's unified-auth returns uid +
+	// ori_session_id in the token response and gates get-user-front behind
+	// legacy header auth (userId/sessionId) on a /{uid} path; a generic OIDC
+	// gateway returns only access_token and uses a Bearer userinfo call.
+	var userInfoBody []byte
+	if strings.TrimSpace(tok.UID) != "" {
+		body, status, ferr := h.fetchRdcloudVendorProfile(r.Context(), userinfoURL, tok.UID, tok.SessionID)
+		if ferr != nil {
+			slog.Error("rdcloud userinfo fetch failed", "error", ferr)
+			writeError(w, http.StatusBadGateway, "failed to fetch user info from srdcloud")
+			return
+		}
+		if status != http.StatusOK {
+			slog.Error("rdcloud userinfo returned error", "status", status)
+			writeError(w, http.StatusBadGateway, "failed to fetch user info from srdcloud")
+			return
+		}
+		userInfoBody = body
+	} else {
+		userInfoReq, rerr := http.NewRequestWithContext(r.Context(), http.MethodGet, userinfoURL, nil)
+		if rerr != nil {
+			slog.Error("failed to create rdcloud userinfo request", "error", rerr)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		userInfoReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		userInfoReq.Header.Set("Accept", "application/json")
 
-	if userInfoResp.StatusCode != http.StatusOK {
-		slog.Error("rdcloud userinfo returned error", "status", userInfoResp.StatusCode)
-		writeError(w, http.StatusBadGateway, "failed to fetch user info from srdcloud")
-		return
+		userInfoResp, derr := h.rdcloudHTTPClient().Do(userInfoReq)
+		if derr != nil {
+			slog.Error("rdcloud userinfo fetch failed", "error", derr)
+			writeError(w, http.StatusBadGateway, "failed to fetch user info from srdcloud")
+			return
+		}
+		defer userInfoResp.Body.Close()
+
+		if userInfoResp.StatusCode != http.StatusOK {
+			slog.Error("rdcloud userinfo returned error", "status", userInfoResp.StatusCode)
+			writeError(w, http.StatusBadGateway, "failed to fetch user info from srdcloud")
+			return
+		}
+
+		userInfoBody, err = io.ReadAll(io.LimitReader(userInfoResp.Body, 1<<20))
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "failed to read srdcloud user info")
+			return
+		}
 	}
 
-	userInfoBody, err := io.ReadAll(io.LimitReader(userInfoResp.Body, 1<<20))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "failed to read srdcloud user info")
-		return
-	}
+	slog.Info("rdcloud userinfo response fields", "fields", rdcloudFieldNames(userInfoBody))
 	profile, err := parseRdcloudUserInfo(userInfoBody)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "failed to parse srdcloud user info")
 		return
+	}
+	// The vendor profile may omit a subject; the token's uid is the stable
+	// srdcloud account id, so bind it as the subject when absent.
+	if profile.subject() == "" && strings.TrimSpace(tok.UID) != "" {
+		profile.UserID = tok.UID
+	}
+
+	// Bridge the OAuth access token to the vendor's business-token pair so the
+	// central refresher owns a refreshable x_cf_refresh_token lineage. Optional
+	// and best effort: only when RDCLOUD_CF_TOKEN_URL is configured, and a
+	// failure never blocks the sign-in the user just authenticated for.
+	if cfTokenURL := strings.TrimSpace(os.Getenv("RDCLOUD_CF_TOKEN_URL")); cfTokenURL != "" && strings.TrimSpace(tok.AccessToken) != "" {
+		bridged, berr := h.bridgeRdcloudCfToken(r.Context(), cfTokenURL, tok.AccessToken, tok.UID, tok.SessionID)
+		switch {
+		case berr != nil:
+			slog.Warn("rdcloud cf token bridge failed; keeping exchanged tokens", "error", berr)
+		case bridged != nil:
+			slog.Info("rdcloud cf token bridge",
+				"has_access", strings.TrimSpace(bridged.AccessToken) != "",
+				"has_refresh", strings.TrimSpace(bridged.RefreshToken) != "")
+			if strings.TrimSpace(bridged.AccessToken) != "" {
+				tok.AccessToken = bridged.AccessToken
+			}
+			if strings.TrimSpace(bridged.RefreshToken) != "" {
+				tok.RefreshToken = bridged.RefreshToken
+			}
+			if bridged.ExpiresIn > 0 {
+				tok.ExpiresIn = bridged.ExpiresIn
+			}
+		}
 	}
 
 	email := strings.ToLower(profile.emailAddr())
