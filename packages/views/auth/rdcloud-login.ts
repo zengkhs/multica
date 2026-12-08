@@ -15,10 +15,13 @@ export interface RdcloudAuthorizeConfig {
   redirectUri: string;
 }
 
-/** Callback route of the srdcloud flow. The vendor relay redirects the
- *  browser here after appending `code`; the CSRF state rides along as its
- *  query parameter so the shared callback guard keeps working unchanged. */
-export const RDCLOUD_CALLBACK_PATH = "/auth/rdcloud/callback";
+/** Relay-facing callback path. The vendor relay validates the decoded
+ *  destination and rejects the `localhost` hostname — the proven format
+ *  (vendor CLI / verified web-demo) is `http://127.0.0.1:<port>/oauth2callback`
+ *  with an optional query. The web app serves this path as an alias of the
+ *  real callback route; the CSRF state rides along as its query parameter so
+ *  the shared callback guard keeps working unchanged. */
+export const RDCLOUD_RELAY_CALLBACK_PATH = "/oauth2callback";
 
 /**
  * Start the srdcloud authorization-code redirect — shared by the login page
@@ -57,7 +60,7 @@ export async function startRdcloudLogin(
     ...metadata,
     codeVerifier: pkce.verifier,
   });
-  const callbackUrl = `${window.location.origin}${RDCLOUD_CALLBACK_PATH}?state=${csrfState}`;
+  const callbackUrl = `${window.location.origin}${RDCLOUD_RELAY_CALLBACK_PATH}?state=${csrfState}`;
   const state = btoa(callbackUrl);
   const params = new URLSearchParams({
     client_id: config.clientId,

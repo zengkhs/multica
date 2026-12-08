@@ -25,10 +25,15 @@ beforeEach(() => {
   }
   sessionStorage.clear();
   // jsdom cannot navigate; a plain href sink captures the redirect target.
+  // The vendor relay rejects the localhost hostname, so the real flow runs
+  // on the 127.0.0.1 origin; mirror that here.
   Object.defineProperty(window, "location", {
     configurable: true,
     writable: true,
-    value: { href: "http://localhost:3000/login", origin: "http://localhost:3000" },
+    value: {
+      href: "http://127.0.0.1:3000/login",
+      origin: "http://127.0.0.1:3000",
+    },
   });
 });
 
@@ -62,9 +67,10 @@ describe("startRdcloudLogin", () => {
     expect(url.searchParams.has("scope")).toBe(false);
 
     // state = base64(callback URL carrying the single-use CSRF token).
+    // The path mirrors the vendor CLI's proven relay format.
     const { callbackUrl, csrfState } = decodeRelayState();
     expect(callbackUrl).toBe(
-      `http://localhost:3000/auth/rdcloud/callback?state=${csrfState}`,
+      `http://127.0.0.1:3000/oauth2callback?state=${csrfState}`,
     );
     expect(csrfState).toMatch(/^[0-9a-f]{48}$/);
 
@@ -102,7 +108,7 @@ describe("startRdcloudLogin", () => {
     });
     try {
       expect(await startRdcloudLogin(config)).toBe(false);
-      expect(window.location.href).toBe("http://localhost:3000/login");
+      expect(window.location.href).toBe("http://127.0.0.1:3000/login");
       // No half-started flow may linger in storage.
       expect(sessionStorage.getItem("multica_google_oauth_states")).toBeNull();
     } finally {
