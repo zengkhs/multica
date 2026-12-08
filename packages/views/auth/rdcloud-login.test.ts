@@ -67,11 +67,16 @@ describe("startRdcloudLogin", () => {
     expect(url.searchParams.has("scope")).toBe(false);
 
     // state = base64(callback URL carrying the single-use CSRF token).
-    // The path mirrors the vendor CLI's proven relay format.
+    // The proven web shape: /oauth2callback?state=<csrf> only; adding the
+    // CLI-only from/randomCode params made the vendor relay reject the leg.
     const { callbackUrl, csrfState } = decodeRelayState();
-    expect(callbackUrl).toBe(
-      `http://127.0.0.1:3000/oauth2callback?state=${csrfState}`,
+    const cb = new URL(callbackUrl);
+    expect(`${cb.origin}${cb.pathname}`).toBe(
+      "http://127.0.0.1:3000/oauth2callback",
     );
+    expect(cb.searchParams.get("state")).toBe(csrfState);
+    expect(cb.searchParams.get("from")).toBeNull();
+    expect(cb.searchParams.get("randomCode")).toBeNull();
     expect(csrfState).toMatch(/^[0-9a-f]{48}$/);
 
     // Only the challenge travels; the verifier stays bound to the state record.

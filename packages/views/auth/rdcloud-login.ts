@@ -60,6 +60,10 @@ export async function startRdcloudLogin(
     ...metadata,
     codeVerifier: pkce.verifier,
   });
+  // Keep the proven web callback shape (?state=<csrf>): the vendor relay
+  // whitelists it and the callback page reads the csrf back from it. Mixing
+  // the CLI-only params (from/randomCode) into this shape made the relay
+  // reject the authorize leg with error=auth_failed.
   const callbackUrl = `${window.location.origin}${RDCLOUD_RELAY_CALLBACK_PATH}?state=${csrfState}`;
   const state = btoa(callbackUrl);
   const params = new URLSearchParams({
