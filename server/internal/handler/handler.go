@@ -473,6 +473,11 @@ type Handler struct {
 	// login then skips token persistence rather than storing plaintext.
 	// Wired in cmd/server/router.go after New.
 	RdcloudSecretBox *secretbox.Box
+	// RuntimeHosts provisions one container runtime host per srdcloud-bound
+	// user (plan A). Nil unless MULTICA_RUNTIME_HOST_DRIVER=docker plus image
+	// and server URL are configured; the login hook, reconciler and bootstrap
+	// routes are all nil-gated. Wired in cmd/server/router.go after New.
+	RuntimeHosts *RuntimeHostProvisioner
 	// AgentSecrets seals agent custom_env / custom_args / mcp_config and
 	// workspace MCP server configs at rest. Nil when no key is configured,
 	// which keeps plaintext storage (see internal/agentsecret). Wired in

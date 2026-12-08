@@ -51,6 +51,13 @@ func setRdcloudTestEnv(t *testing.T) {
 	t.Setenv("RDCLOUD_CLIENT_SECRET", "test-secret")
 	t.Setenv("RDCLOUD_TOKEN_URL", rdcloudTestTokenURL)
 	t.Setenv("RDCLOUD_USERINFO_URL", rdcloudTestUserinfoURL)
+	// Clear the optional endpoints so an ambient deployment env (e.g. a dev
+	// container wired to the real vendor) cannot leak extra requests — the
+	// cf-token bridge, redirect default or refresh sweeper — into wire mocks.
+	// Tests that exercise them set their own values afterwards.
+	t.Setenv("RDCLOUD_CF_TOKEN_URL", "")
+	t.Setenv("RDCLOUD_REDIRECT_URI", "")
+	t.Setenv("RDCLOUD_REFRESH_URL", "")
 }
 
 func TestRdcloudOAuthDefaultClientHasTimeout(t *testing.T) {
@@ -458,7 +465,7 @@ func TestParseRdcloudTokenResponse(t *testing.T) {
 		{name: "malformed", body: `{`, wantErr: true},
 		// Vendor spellings observed in the CodeFreeSpace desktop client.
 		{name: "xcf only", body: `{"x_cf_token":"xa","x_cf_refresh_token":"xr","x_cf_token_expires_in":900}`, wantAccess: "xa", wantRefresh: "xr", wantExpires: 900},
-		{name: "standard wins over xcf", body: `{"access_token":"a","x_cf_token":"xa","expires_in":60,"x_cf_token_expires_in":900}`, wantAccess: "a", wantExpires: 60},
+		{name: "xcf wins over standard", body: `{"access_token":"a","x_cf_token":"xa","expires_in":60,"x_cf_token_expires_in":900}`, wantAccess: "xa", wantExpires: 900},
 		{name: "xcf refresh fallback", body: `{"access_token":"a","x_cf_refresh_token":"xr"}`, wantAccess: "a", wantRefresh: "xr"},
 		{name: "xcf envelope", body: `{"code":0,"data":{"x_cf_token":"xa","x_cf_token_expires_in":30}}`, wantAccess: "xa", wantExpires: 30},
 		{name: "form encoded", body: `access_token=a&refresh_token=r&token_type=bearer&expires_in=1800`, wantAccess: "a", wantRefresh: "r", wantExpires: 1800},

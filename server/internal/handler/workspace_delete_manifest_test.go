@@ -141,6 +141,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"project_resource":                   workspaceDelete,
 	"quick_action":                       workspaceDelete,
 	"rdcloud_identity":                   workspaceDeleteKeep, // user-scoped srdcloud token binding, no workspace_id; the central refresher owns its lifecycle
+	"runtime_host":                       workspaceDelete,     // per-user runtime host binding; rows cascade with the workspace FK. The host PAT is user-scoped (keep) and the container is reclaimed by the provisioner on the next ensure/rebuild.
 	"runtime_profile":                    workspaceDelete,
 	"schema_migrations":                  workspaceDeleteKeep,
 	"search_index_change":                workspaceDelete,

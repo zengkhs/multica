@@ -199,9 +199,10 @@ const (
 // refreshRdcloudIdentity refreshes one account under a row lock. The HTTP
 // call happens inside the transaction on purpose: the lock is what prevents
 // two replicas from rotating the same lineage, and it is bounded by the
-// 15-second OAuth client timeout.
-func (h *Handler) refreshRdcloudIdentity(ctx context.Context, pool *pgxpool.Pool, userID pgtype.UUID, refreshURL, clientID, clientSecret string) {
-	tx, err := pool.Begin(ctx)
+// 15-second OAuth client timeout. Accepts any txStarter so both the sweeper
+// (pool) and on-demand consumers (h.TxStarter) share the exact same path.
+func (h *Handler) refreshRdcloudIdentity(ctx context.Context, starter txStarter, userID pgtype.UUID, refreshURL, clientID, clientSecret string) {
+	tx, err := starter.Begin(ctx)
 	if err != nil {
 		slog.Warn("rdcloud refresh tx begin failed", "user_id", uuidToString(userID), "error", err)
 		return
@@ -351,6 +352,12 @@ func (h *Handler) postRdcloudRefresh(ctx context.Context, refreshURL, clientID, 
 		slog.Warn("rdcloud refresh response malformed")
 		return nil, rdcloudRefreshTransient
 	}
+	// Field names and token_type only — never values: the body carries the
+	// rotated credentials. Confirms which lineage the refresh grant emits.
+	slog.Info("rdcloud refresh response fields",
+		"fields", rdcloudFieldNames(body),
+		"token_type", tok.TokenType,
+		"has_xcf", strings.TrimSpace(tok.XcfToken) != "")
 	return tok, rdcloudRefreshOK
 }
 
@@ -390,4 +397,86 @@ func (h *Handler) notifyRdcloudAuthExpired(ctx context.Context, userID pgtype.UU
 				"error", err)
 		}
 	}
+}
+
+// rdcloudCredential is a decrypted, ready-to-use provider access token. It
+// exists only in memory for the duration of one request — never logged, never
+// persisted outside rdcloud_identity.
+type rdcloudCredential struct {
+	AccessToken   string
+	ExpiresAt     pgtype.Timestamptz
+	RdcloudUserID string
+}
+
+// errRdcloudNotUsable means the binding cannot currently serve a token: no
+// row, expired lineage, or tokens absent (no at-rest key / cleared on reject).
+var errRdcloudNotUsable = errors.New("rdcloud identity has no usable access token")
+
+// rdcloudFreshAccessToken returns the user's access token, rotating the pair
+// first when it is due (same lead as the sweeper) so a consumer never receives
+// a token that lapses mid-use. Shared by the runtime-host bootstrap gate and
+// the credential-gateway feed; both are server-side consumers, so the refresh
+// stays inside the ONE central lineage.
+func (h *Handler) rdcloudFreshAccessToken(ctx context.Context, userID pgtype.UUID) (*rdcloudCredential, error) {
+	if h.DB == nil || h.RdcloudSecretBox == nil {
+		return nil, errRdcloudNotUsable
+	}
+	read := func() (*rdcloudCredential, []byte, error) {
+		var accessEnc []byte
+		var expires pgtype.Timestamptz
+		var subject, status string
+		err := h.DB.QueryRow(ctx, `
+			SELECT access_token_enc, token_expires_at, rdcloud_user_id, status
+			FROM rdcloud_identity WHERE user_id = $1`, userID).Scan(&accessEnc, &expires, &subject, &status)
+		if err != nil {
+			return nil, nil, err
+		}
+		if status != rdcloudIdentityActive || len(accessEnc) == 0 {
+			return nil, nil, errRdcloudNotUsable
+		}
+		return &rdcloudCredential{ExpiresAt: expires, RdcloudUserID: subject}, accessEnc, nil
+	}
+	cred, accessEnc, err := read()
+	if err != nil {
+		return nil, err
+	}
+	if !cred.ExpiresAt.Valid || cred.ExpiresAt.Time.Before(time.Now().Add(rdcloudRefreshLead)) {
+		refreshURL := strings.TrimSpace(os.Getenv("RDCLOUD_REFRESH_URL"))
+		clientID := os.Getenv("RDCLOUD_CLIENT_ID")
+		clientSecret := os.Getenv("RDCLOUD_CLIENT_SECRET")
+		if refreshURL != "" && clientID != "" && clientSecret != "" && h.TxStarter != nil {
+			h.refreshRdcloudIdentity(ctx, h.TxStarter, userID, refreshURL, clientID, clientSecret)
+			cred, accessEnc, err = read()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if cred.ExpiresAt.Valid && !cred.ExpiresAt.Time.After(time.Now()) {
+		return nil, errRdcloudNotUsable
+	}
+	plain, err := h.RdcloudSecretBox.Open(accessEnc)
+	if err != nil {
+		return nil, err
+	}
+	cred.AccessToken = string(plain)
+	return cred, nil
+}
+
+// rdcloudProviderBaseURL derives the vendor API origin (scheme://host) from
+// the configured OAuth endpoints, so downstream consumers (the credential
+// gateway) never hard-code a vendor domain. Empty when nothing is configured.
+func rdcloudProviderBaseURL() string {
+	for _, key := range []string{"RDCLOUD_REFRESH_URL", "RDCLOUD_TOKEN_URL", "RDCLOUD_AUTH_URL"} {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		return u.Scheme + "://" + u.Host
+	}
+	return ""
 }

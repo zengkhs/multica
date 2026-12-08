@@ -1552,6 +1552,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		logSecretboxGateDisabled("rdcloud token persistence", "MULTICA_RDCLOUD_SECRET_KEY", err)
 	}
 
+	// Per-user runtime host provisioning (plan A). Off unless
+	// MULTICA_RUNTIME_HOST_DRIVER=docker plus image/server URL are set; the
+	// login hook, reconciler and bootstrap routes are nil-gated on it.
+	h.RuntimeHosts = handler.NewRuntimeHostProvisionerFromEnv(h)
+
 	// Plugin secrets use a dedicated deployment key. Keeping this separate from
 	// VCS and channel secrets gives operators an isolated rotation and blast
 	// radius; without it, saving a `secret` config field fails closed rather
@@ -1784,6 +1789,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// purpose: the bearer token in the URL path IS the credential. Workspace
 	// context is derived from the trigger row, never from request headers.
 	r.Post("/api/webhooks/autopilots/{token}", h.HandleAutopilotWebhook)
+	// Runtime host bootstrap: a freshly provisioned per-user container
+	// exchanges its one-time secret (hashed at rest, 5-minute TTL, single
+	// use) for an owner PAT + credential-gateway virtual key. The secret in
+	// the body IS the credential; the CAS consume makes replays 403.
+	r.With(authRateLimiter(30, time.Minute)).Post("/api/runtime-hosts/bootstrap", h.BootstrapRuntimeHost)
+	// Internal credential feed for the co-located credential gateway. Auth
+	// is a shared-secret header (constant-time compare); 404 when the
+	// deployment has not configured MULTICA_GATEWAY_SHARED_SECRET.
+	r.With(authRateLimiter(120, time.Minute)).Get("/api/internal/rdcloud-credential", h.GetInternalRdcloudCredential)
 	// GitHub App webhook (no Multica auth — requests are authenticated via
 	// HMAC-SHA256 signature in the handler) and post-install setup callback.
 	r.Post("/api/webhooks/github", h.HandleGitHubWebhook)
@@ -1833,6 +1847,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Get("/workspaces", h.ListDaemonWorkspaces)
 		r.Get("/workspaces/{workspaceId}/repos", h.GetDaemonWorkspaceRepos)
 		r.Get("/workspaces/{workspaceId}/runtime-profiles", h.DaemonListRuntimeProfiles)
+		// Task-level vendor credential pull for the per-user runtime host:
+		// owner-bound short-lived access token (refresh token stays server-side).
+		r.Get("/rdcloud-credential", h.GetDaemonRdcloudCredential)
 
 		// Agent-triggered plugin hooks. The daemon's local MCP server calls
 		// this when an agent picks one of its tools; the server makes the
@@ -1932,6 +1949,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Get("/api/me", h.GetMe)
 		// srdcloud token lifecycle (read-only; the sweeper owns mutations).
 		r.Get("/api/rdcloud/status", h.GetRdcloudStatus)
+		// Per-user runtime host state + forced rebuild (plan A).
+		r.Get("/api/rdcloud/runtime-host", h.GetMyRuntimeHost)
+		r.Post("/api/rdcloud/runtime-host/rebuild", h.RebuildMyRuntimeHost)
 		// A task token authenticates as its runtime owner whoever triggered
 		// the run. The profile is who the person is, so changing it needs that
 		// owner behind the run (RequireSelf) or a human credential; the other

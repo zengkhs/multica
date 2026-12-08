@@ -790,6 +790,9 @@ func main() {
 	// Central srdcloud token keep-alive: the server is the single refresh
 	// authority for every bound account (see rdcloud_session.go).
 	go h.RunRdcloudTokenRefresher(sweepCtx, pool)
+	if h.RuntimeHosts != nil {
+		go h.RuntimeHosts.RunReconciler(sweepCtx)
+	}
 	go runRuntimeSweeper(sweepCtx, queries, liveness, taskSvc, bus, runtimeReconnectGrace)
 	if telemetryWorker != nil {
 		go telemetryWorker.Run(sweepCtx)

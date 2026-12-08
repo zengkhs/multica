@@ -134,18 +134,19 @@ type rdcloudTokenResponse struct {
 	SessionIDAlt string `json:"sessionId"`
 }
 
-// normalize folds the vendor spellings into the standard fields. The standard
-// access_token wins when both are present: it is the credential the vendor's
-// own login-stage profile call presents as Bearer. x_cf_* is the fallback for
-// gateways that only emit the business-token shape.
+// normalize folds the vendor spellings into the standard fields. The business
+// token (x_cf_token) wins when both are present: acbackend's environment-mode
+// API authenticates with the cf lineage, while the plain OAuth access_token is
+// only the SSO/profile credential. x_cf_* absent keeps the standard fields for
+// generic OIDC gateways.
 func (t *rdcloudTokenResponse) normalize() {
-	if strings.TrimSpace(t.AccessToken) == "" {
+	if strings.TrimSpace(t.XcfToken) != "" {
 		t.AccessToken = t.XcfToken
 	}
-	if strings.TrimSpace(t.RefreshToken) == "" {
+	if strings.TrimSpace(t.XcfRefreshToken) != "" {
 		t.RefreshToken = t.XcfRefreshToken
 	}
-	if t.ExpiresIn == 0 {
+	if t.XcfExpiresIn > 0 {
 		t.ExpiresIn = t.XcfExpiresIn
 	}
 	if strings.TrimSpace(t.UID) == "" {
@@ -566,6 +567,8 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 	// sign-in without leaking tokens or PII into logs.
 	slog.Info("rdcloud token response fields",
 		"fields", rdcloudFieldNames(tokenBody),
+		"token_type", tok.TokenType,
+		"has_xcf", strings.TrimSpace(tok.XcfToken) != "",
 		"has_uid", tok.UID != "", "has_session", tok.SessionID != "")
 
 	// Fetch the user profile. The vendor's unified-auth returns uid +
@@ -633,7 +636,10 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 	// central refresher owns a refreshable x_cf_refresh_token lineage. Optional
 	// and best effort: only when RDCLOUD_CF_TOKEN_URL is configured, and a
 	// failure never blocks the sign-in the user just authenticated for.
-	if cfTokenURL := strings.TrimSpace(os.Getenv("RDCLOUD_CF_TOKEN_URL")); cfTokenURL != "" && strings.TrimSpace(tok.AccessToken) != "" {
+	// Skip when the exchange already returned the business lineage: the legacy
+	// bridge emits a web-session cf pair that acbackend rejects for CLI use.
+	cfShaped := strings.TrimSpace(tok.XcfToken) != "" || tok.TokenType == "cf_token"
+	if cfTokenURL := strings.TrimSpace(os.Getenv("RDCLOUD_CF_TOKEN_URL")); cfTokenURL != "" && strings.TrimSpace(tok.AccessToken) != "" && !cfShaped {
 		bridged, berr := h.bridgeRdcloudCfToken(r.Context(), cfTokenURL, tok.AccessToken, tok.UID, tok.SessionID)
 		switch {
 		case berr != nil:
@@ -710,6 +716,19 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 	// a persistence failure must not lock the user out of the session they
 	// just authenticated for.
 	h.persistRdcloudIdentity(r.Context(), user, profile, tok)
+
+	// Plan A: asynchronously provision the user's container runtime host.
+	// Never blocks or fails the login — the reconciler retries on its tick.
+	if h.RuntimeHosts != nil {
+		uid := user.ID
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			if err := h.RuntimeHosts.EnsureHostsForUser(ctx, uid); err != nil {
+				slog.Warn("runtime host provisioning after login failed", "user_id", uuidToString(uid), "error", err)
+			}
+		}()
+	}
 
 	tokenString, err := h.issueJWT(user)
 	if err != nil {
