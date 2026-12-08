@@ -1438,7 +1438,11 @@ export class ApiClient {
       else if (res.status === 403 && isAccessNotAllowedBody(body)) {
         this.handleUnauthorized(credentialUsed, ACCESS_NOT_ALLOWED_CODE);
       }
-      const logLevel = res.status === 404 ? "warn" : "error";
+      // 401 is an expected negative answer for the auth probe (getMe on the
+      // login page) and for expired sessions — both are handled by callers.
+      // Logging it as error trips the Next.js dev overlay on every clean
+      // visit to the login page; warn keeps it visible without the modal.
+      const logLevel = res.status === 404 || res.status === 401 ? "warn" : "error";
       this.logger[logLevel](`← ${res.status} ${path}`, { rid, duration: `${Date.now() - start}ms`, error: message });
       observer?.onEnd({ requestId: rid, status: res.status, error: message });
       throw new ApiError(message, res.status, res.statusText, body, parseRetryAfter(res.headers.get("Retry-After")));
