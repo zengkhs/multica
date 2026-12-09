@@ -6,7 +6,7 @@
  * with the matching `provider`.
  */
 
-export type VCSProvider = "forgejo" | "gitea" | "gitlab";
+export type VCSProvider = "forgejo" | "gitea" | "gitlab" | "rdcloud";
 
 export interface VCSConnection {
   id: string;
@@ -42,6 +42,10 @@ export interface ConnectVCSRequest {
   provider: VCSProvider;
   instance_url: string;
   access_token: string;
+  /** Git username for HTTPS clone/push (plaintext, not a secret). */
+  git_username?: string;
+  /** Git token for HTTPS clone/push (stored encrypted, used by daemon). */
+  git_token?: string;
 }
 
 export interface ConnectVCSResponse extends VCSConnection {

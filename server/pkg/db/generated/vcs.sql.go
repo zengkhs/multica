@@ -92,7 +92,7 @@ func (q *Queries) FindVCSPullRequestByURL(ctx context.Context, arg FindVCSPullRe
 }
 
 const getVCSConnectionByID = `-- name: GetVCSConnectionByID :one
-SELECT id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, connected_by_id, created_at, updated_at FROM vcs_connection
+SELECT id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, git_username, git_token_encrypted, connected_by_id, created_at, updated_at FROM vcs_connection
 WHERE id = $1
 `
 
@@ -107,6 +107,8 @@ func (q *Queries) GetVCSConnectionByID(ctx context.Context, id pgtype.UUID) (Vcs
 		&i.AccountLogin,
 		&i.AccessTokenEncrypted,
 		&i.WebhookSecretEncrypted,
+		&i.GitUsername,
+		&i.GitTokenEncrypted,
 		&i.ConnectedByID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -345,7 +347,7 @@ func (q *Queries) ListIssueIDsForVCSPullRequest(ctx context.Context, pullRequest
 
 const listVCSConnectionsByWorkspace = `-- name: ListVCSConnectionsByWorkspace :many
 
-SELECT id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, connected_by_id, created_at, updated_at FROM vcs_connection
+SELECT id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, git_username, git_token_encrypted, connected_by_id, created_at, updated_at FROM vcs_connection
 WHERE workspace_id = $1
 ORDER BY created_at ASC
 `
@@ -370,6 +372,8 @@ func (q *Queries) ListVCSConnectionsByWorkspace(ctx context.Context, workspaceID
 			&i.AccountLogin,
 			&i.AccessTokenEncrypted,
 			&i.WebhookSecretEncrypted,
+			&i.GitUsername,
+			&i.GitTokenEncrypted,
 			&i.ConnectedByID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
@@ -505,7 +509,7 @@ UPDATE vcs_connection
 SET webhook_secret_encrypted = $3,
     updated_at = now()
 WHERE id = $1 AND workspace_id = $2
-RETURNING id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, connected_by_id, created_at, updated_at
+RETURNING id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, git_username, git_token_encrypted, connected_by_id, created_at, updated_at
 `
 
 type RotateVCSConnectionWebhookSecretParams struct {
@@ -525,6 +529,8 @@ func (q *Queries) RotateVCSConnectionWebhookSecret(ctx context.Context, arg Rota
 		&i.AccountLogin,
 		&i.AccessTokenEncrypted,
 		&i.WebhookSecretEncrypted,
+		&i.GitUsername,
+		&i.GitTokenEncrypted,
 		&i.ConnectedByID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -597,9 +603,10 @@ func (q *Queries) UpsertVCSCommitStatus(ctx context.Context, arg UpsertVCSCommit
 const upsertVCSConnection = `-- name: UpsertVCSConnection :one
 INSERT INTO vcs_connection (
     workspace_id, provider, instance_url, account_login,
-    access_token_encrypted, webhook_secret_encrypted, connected_by_id
+    access_token_encrypted, webhook_secret_encrypted, connected_by_id,
+    git_username, git_token_encrypted
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
 ON CONFLICT (workspace_id, instance_url) DO UPDATE SET
     provider                 = EXCLUDED.provider,
@@ -607,8 +614,10 @@ ON CONFLICT (workspace_id, instance_url) DO UPDATE SET
     access_token_encrypted   = EXCLUDED.access_token_encrypted,
     webhook_secret_encrypted = EXCLUDED.webhook_secret_encrypted,
     connected_by_id          = EXCLUDED.connected_by_id,
+    git_username             = EXCLUDED.git_username,
+    git_token_encrypted      = EXCLUDED.git_token_encrypted,
     updated_at               = now()
-RETURNING id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, connected_by_id, created_at, updated_at
+RETURNING id, workspace_id, provider, instance_url, account_login, access_token_encrypted, webhook_secret_encrypted, git_username, git_token_encrypted, connected_by_id, created_at, updated_at
 `
 
 type UpsertVCSConnectionParams struct {
@@ -619,6 +628,8 @@ type UpsertVCSConnectionParams struct {
 	AccessTokenEncrypted   string      `json:"access_token_encrypted"`
 	WebhookSecretEncrypted string      `json:"webhook_secret_encrypted"`
 	ConnectedByID          pgtype.UUID `json:"connected_by_id"`
+	GitUsername            string      `json:"git_username"`
+	GitTokenEncrypted      string      `json:"git_token_encrypted"`
 }
 
 // Reconnecting the same instance rotates the stored token/secret, provider,
@@ -632,6 +643,8 @@ func (q *Queries) UpsertVCSConnection(ctx context.Context, arg UpsertVCSConnecti
 		arg.AccessTokenEncrypted,
 		arg.WebhookSecretEncrypted,
 		arg.ConnectedByID,
+		arg.GitUsername,
+		arg.GitTokenEncrypted,
 	)
 	var i VcsConnection
 	err := row.Scan(
@@ -642,6 +655,8 @@ func (q *Queries) UpsertVCSConnection(ctx context.Context, arg UpsertVCSConnecti
 		&i.AccountLogin,
 		&i.AccessTokenEncrypted,
 		&i.WebhookSecretEncrypted,
+		&i.GitUsername,
+		&i.GitTokenEncrypted,
 		&i.ConnectedByID,
 		&i.CreatedAt,
 		&i.UpdatedAt,

@@ -49,12 +49,20 @@ import { useT } from "../../i18n";
 import { SettingsRow } from "./settings-layout";
 import { HostMark, HostStatus } from "./code-host";
 
-const PROVIDERS: VCSProvider[] = ["forgejo", "gitea", "gitlab"];
+const PROVIDERS: VCSProvider[] = ["forgejo", "gitea", "gitlab", "rdcloud"];
 const PROVIDER_LABELS: Record<VCSProvider, string> = {
   forgejo: "Forgejo",
   gitea: "Gitea",
   gitlab: "GitLab",
+  rdcloud: "研发云",
 };
+const PROVIDER_PLACEHOLDERS: Record<VCSProvider, string> = {
+  forgejo: "https://forgejo.example.com",
+  gitea: "https://gitea.example.com",
+  gitlab: "https://gitlab.example.com",
+  rdcloud: "https://www.srdcloud.cn",
+};
+
 const PROVIDER_OPTIONS = PROVIDERS.map((p) => ({
   value: p,
   label: PROVIDER_LABELS[p],
@@ -80,6 +88,8 @@ export function VCSConnectionRows() {
   const [provider, setProvider] = useState<VCSProvider>("forgejo");
   const [instanceUrl, setInstanceUrl] = useState("");
   const [token, setToken] = useState("");
+  const [gitUsername, setGitUsername] = useState("");
+  const [gitToken, setGitToken] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [webhook, setWebhook] = useState<ConnectVCSResponse | null>(null);
   const [rotateTarget, setRotateTarget] = useState<string | null>(null);
@@ -95,10 +105,14 @@ export function VCSConnectionRows() {
         provider,
         instance_url: instanceUrl.trim(),
         access_token: token.trim(),
+        git_username: gitUsername.trim(),
+        git_token: gitToken.trim(),
       });
       await qc.invalidateQueries({ queryKey: ["vcs", wsId] });
       setInstanceUrl("");
       setToken("");
+      setGitUsername("");
+      setGitToken("");
       setConnectOpen(false);
       setWebhook(resp);
     } catch (e) {
@@ -294,7 +308,7 @@ export function VCSConnectionRows() {
               <Label htmlFor="vcs-url">{t(($) => $.vcs.form_instance_url_label)}</Label>
               <Input
                 id="vcs-url"
-                placeholder="https://forgejo.example.com"
+                placeholder={PROVIDER_PLACEHOLDERS[provider]}
                 value={instanceUrl}
                 onChange={(e) => setInstanceUrl(e.target.value)}
                 disabled={connecting}
@@ -312,6 +326,30 @@ export function VCSConnectionRows() {
                 disabled={connecting}
               />
               <p className="text-caption text-muted-foreground">{t(($) => $.vcs.form_token_hint)}</p>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="vcs-git-username">{t(($) => $.vcs.form_git_username_label)}</Label>
+              <Input
+                id="vcs-git-username"
+                placeholder={t(($) => $.vcs.form_git_username_placeholder)}
+                value={gitUsername}
+                onChange={(e) => setGitUsername(e.target.value)}
+                disabled={connecting}
+              />
+              <p className="text-caption text-muted-foreground">{t(($) => $.vcs.form_git_username_hint)}</p>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="vcs-git-token">{t(($) => $.vcs.form_git_token_label)}</Label>
+              <Input
+                id="vcs-git-token"
+                type="password"
+                autoComplete="off"
+                placeholder={t(($) => $.vcs.form_git_token_placeholder)}
+                value={gitToken}
+                onChange={(e) => setGitToken(e.target.value)}
+                disabled={connecting}
+              />
+              <p className="text-caption text-muted-foreground">{t(($) => $.vcs.form_git_token_hint)}</p>
             </div>
             <DialogFooter>
               <Button

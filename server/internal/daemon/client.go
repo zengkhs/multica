@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/multica-ai/multica/server/internal/daemon/localenv"
+	"github.com/multica-ai/multica/server/internal/daemon/repocache"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/httptransport"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -1242,6 +1243,11 @@ type RegisterResponse struct {
 	ReposVersion string          `json:"repos_version"`
 	Settings     json.RawMessage `json:"settings,omitempty"`
 	CACerts      string          `json:"ca_certs,omitempty"`
+	// GitCredentials carries decrypted git credentials from the workspace's
+	// VCS connections, keyed by instance URL host. The daemon uses these for
+	// git clone/push when present; when absent or empty for a host, git falls
+	// back to the machine's own credential helpers (gh, GCM, etc.).
+	GitCredentials map[string]repocache.GitCredential `json:"git_credentials,omitempty"`
 }
 
 func (c *Client) Register(ctx context.Context, req map[string]any) (*RegisterResponse, error) {
@@ -1260,6 +1266,11 @@ type WorkspaceReposResponse struct {
 	// CACerts is the server's extra CA certificates (PEM) for git; see
 	// applyGitCACerts.
 	CACerts string `json:"ca_certs,omitempty"`
+	// GitCredentials carries decrypted git credentials from the workspace's
+	// VCS connections, keyed by instance URL host. The daemon uses these for
+	// git clone/push when present; when absent or empty for a host, git falls
+	// back to the machine's own credential helpers (gh, GCM, etc.).
+	GitCredentials map[string]repocache.GitCredential `json:"git_credentials,omitempty"`
 }
 
 func (c *Client) GetWorkspaceRepos(ctx context.Context, workspaceID string) (*WorkspaceReposResponse, error) {

@@ -59,14 +59,40 @@ func gitEnv() []string {
 		}
 	}
 
+	// Count how many config entries we'll add: safe.directory always,
+	// credential.helper when git credentials are active.
+	extra := 1 // safe.directory
+	if helper := activeGitCredentialHelper(); helper != "" {
+		extra++
+	}
+
 	idx := strconv.Itoa(existing)
-	return append(base,
+	env := append(base,
 		"GIT_TERMINAL_PROMPT=0",
 		"GCM_INTERACTIVE=never",
-		"GIT_CONFIG_COUNT="+strconv.Itoa(existing+1),
+		"GIT_CONFIG_COUNT="+strconv.Itoa(existing+extra),
 		"GIT_CONFIG_KEY_"+idx+"=safe.directory",
 		"GIT_CONFIG_VALUE_"+idx+"=*",
 	)
+
+	// Inject the git credential helper when the server sent git credentials
+	// for this workspace. The helper script looks up the host in a
+	// credentials file and outputs username/password for a match. Hosts not
+	// in the file produce no output, so git falls through to the machine's
+	// own credential helpers (gh, GCM, etc.). Without this injection, git
+	// uses only the machine's default credential helpers.
+	if helper := activeGitCredentialHelper(); helper != "" {
+		if st := gitCredState.Load(); st != nil {
+			env = append(env, "MULTICA_GIT_CRED_FILE="+st.credFile)
+		}
+		idx2 := strconv.Itoa(existing + 1)
+		env = append(env,
+			"GIT_CONFIG_KEY_"+idx2+"=credential.helper",
+			"GIT_CONFIG_VALUE_"+idx2+"="+helper,
+		)
+	}
+
+	return env
 }
 
 var agentGitExcludePatterns = []string{

@@ -1,8 +1,9 @@
 // Package vcs is the provider abstraction for token-based Git providers that
 // Multica mirrors pull requests and CI status from: Forgejo, Gitea (Forgejo's
-// upstream, wire-identical), and GitLab. GitHub is intentionally NOT a vcs
-// provider — its App/installation model and check_suite CI differ enough that
-// it keeps its own handler (server/internal/handler/github.go).
+// upstream, wire-identical), GitLab, and 研发云 (srdcloud). GitHub is
+// intentionally NOT a vcs provider — its App/installation model and
+// check_suite CI differ enough that it keeps its own handler
+// (server/internal/handler/github.go).
 //
 // Each provider only contributes the parts that actually differ between
 // providers: how a webhook is authenticated, how its event/payload shapes map to
@@ -25,12 +26,13 @@ const (
 	KindForgejo Kind = "forgejo"
 	KindGitea   Kind = "gitea"
 	KindGitLab  Kind = "gitlab"
+	KindRdcloud Kind = "rdcloud"
 )
 
 // Valid reports whether k is a known provider kind.
 func (k Kind) Valid() bool {
 	switch k {
-	case KindForgejo, KindGitea, KindGitLab:
+	case KindForgejo, KindGitea, KindGitLab, KindRdcloud:
 		return true
 	}
 	return false

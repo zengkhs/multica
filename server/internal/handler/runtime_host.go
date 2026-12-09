@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,9 +54,7 @@ const (
 	runtimeHostStatusProvisioning = "provisioning"
 	runtimeHostStatusActive       = "active"
 	runtimeHostStatusFailed       = "failed"
-	// runtimeHostStatusRecycled is reserved for idle-TTL / offboarding teardown
-	// (later milestone); the reconciler treats it as re-provisionable.
-	runtimeHostStatusRecycled = "recycled"
+	runtimeHostStatusRecycled     = "recycled"
 
 	runtimeHostBootstrapTTL   = 5 * time.Minute
 	runtimeHostRetryBackoff   = 5 * time.Minute
@@ -63,13 +63,59 @@ const (
 	runtimeHostPATValidity    = 90 * 24 * time.Hour
 	runtimeHostPATName        = "runtime-host"
 
+	// runtimeHostDefaultIdleTTL is the task-idle window after which an active
+	// host is reclaimed. Overridable via MULTICA_RUNTIME_HOST_IDLE_TTL; 0/off
+	// disables reclamation entirely.
+	runtimeHostDefaultIdleTTL = 168 * time.Hour
+
 	runtimeHostDefaultNetwork = "multica-runtime-net"
 	// The vendor CLI exposes its models under the built-in "codefree" provider
 	// id; a custom provider id is not registered by the CLI's config loader.
 	runtimeHostDefaultModel = "codefree/Qwen3.8-27B-TokenPlan"
 	// HTTPS port of the co-located gateway's signed vendor facade.
 	runtimeHostFacadePort = "8443"
+
+	// runtimeHostDefaultCacheTTL is how long an unused toolchain download cache
+	// bucket survives. Buckets are keyed by image, so a bucket only ages out
+	// once no live container is refreshing its use stamp.
+	runtimeHostDefaultCacheTTL = 168 * time.Hour
+	// runtimeHostCacheMountTarget is where the shared cache bucket appears
+	// inside the host container. The image's entrypoint reads MULTICA_CACHE_DIR.
+	runtimeHostCacheMountTarget = "/multica-cache"
+	// runtimeHostCacheStamp is the keep-alive file the container entrypoint
+	// touches at start and hourly thereafter. Cleanup reads its mtime instead of
+	// walking the cache tree, so a tick stays O(buckets).
+	runtimeHostCacheStamp = ".multica-cache-used"
 )
+
+// RuntimeHostMount is a bind mount attached to a host container. Source is an
+// absolute path on the Docker host (the engine resolves it there, not inside
+// the server container), Target an absolute path inside the container.
+type RuntimeHostMount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+}
+
+// runtimeHostBinds renders mounts as Engine API Binds strings. Kept separate
+// from EnsureContainer so the rendering is unit-testable without an engine.
+func runtimeHostBinds(mounts []RuntimeHostMount) []string {
+	if len(mounts) == 0 {
+		return nil
+	}
+	binds := make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		if m.Source == "" || m.Target == "" {
+			continue
+		}
+		bind := m.Source + ":" + m.Target
+		if m.ReadOnly {
+			bind += ":ro"
+		}
+		binds = append(binds, bind)
+	}
+	return binds
+}
 
 // RuntimeHostContainerSpec is the driver-neutral description of one host.
 type RuntimeHostContainerSpec struct {
@@ -79,6 +125,7 @@ type RuntimeHostContainerSpec struct {
 	Labels     map[string]string
 	Network    string
 	ExtraHosts []string // "host:ip" entries appended to /etc/hosts
+	Mounts     []RuntimeHostMount
 }
 
 // RuntimeHostDriver abstracts the container engine so tests (and later the
@@ -173,14 +220,18 @@ func (d *DockerDriver) EnsureContainer(ctx context.Context, spec RuntimeHostCont
 	if err := d.removeByName(ctx, spec.Name); err != nil {
 		return err
 	}
+	hostConfig := map[string]any{
+		"NetworkMode": spec.Network,
+		"ExtraHosts":  spec.ExtraHosts,
+	}
+	if binds := runtimeHostBinds(spec.Mounts); len(binds) > 0 {
+		hostConfig["Binds"] = binds
+	}
 	body := map[string]any{
-		"Image":  spec.Image,
-		"Env":    spec.Env,
-		"Labels": spec.Labels,
-		"HostConfig": map[string]any{
-			"NetworkMode": spec.Network,
-			"ExtraHosts":  spec.ExtraHosts,
-		},
+		"Image":      spec.Image,
+		"Env":        spec.Env,
+		"Labels":     spec.Labels,
+		"HostConfig": hostConfig,
 	}
 	createPath := "/v1.43/containers/create?name=" + url.QueryEscape(spec.Name)
 	var created struct {
@@ -258,6 +309,17 @@ type RuntimeHostProvisioner struct {
 	Model             string
 	ExtraHosts        []string
 	HTTPClient        *http.Client
+	// IdleTTL is the task-idle window before an active host is reclaimed.
+	// Zero disables the reaper; the reconciler's provisioning path is unaffected.
+	IdleTTL time.Duration
+	// CacheDir is the host-side root for shared toolchain download caches.
+	// Empty disables the cache mount entirely. The server must see this path at
+	// the same absolute location the Docker engine resolves it, because the
+	// reaper manages the buckets directly.
+	CacheDir string
+	// CacheTTL is how long an unused cache bucket survives. Zero disables the
+	// reaper but leaves the mount in place.
+	CacheTTL time.Duration
 }
 
 // NewRuntimeHostProvisionerFromEnv builds the provisioner when the deployment
@@ -304,8 +366,11 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 			extraHosts = append(extraHosts, entry)
 		}
 	}
+	idleTTL := runtimeHostIdleTTLFromEnv(os.Getenv("MULTICA_RUNTIME_HOST_IDLE_TTL"))
+	cacheDir, cacheTTL := runtimeHostCacheConfigFromEnv()
 	slog.Info("runtime host provisioning enabled",
-		"driver", driver, "image", image, "network", network, "gateway_configured", gatewayURL != "")
+		"driver", driver, "image", image, "network", network, "gateway_configured", gatewayURL != "",
+		"idle_ttl", idleTTL.String(), "cache_dir", cacheDir, "cache_ttl", cacheTTL.String())
 	return &RuntimeHostProvisioner{
 		DB:                h.DB,
 		Queries:           h.Queries,
@@ -320,14 +385,114 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 		Model:             model,
 		ExtraHosts:        extraHosts,
 		HTTPClient:        &http.Client{Timeout: 15 * time.Second},
+		IdleTTL:           idleTTL,
+		CacheDir:          cacheDir,
+		CacheTTL:          cacheTTL,
 	}
 }
 
+// runtimeHostCacheConfigFromEnv resolves the shared cache root and its TTL.
+// An unusable root disables the mount rather than handing the engine a path
+// the server cannot manage: the reaper and the mount must agree on reality.
+func runtimeHostCacheConfigFromEnv() (string, time.Duration) {
+	ttl := runtimeHostCacheTTLFromEnv(os.Getenv("MULTICA_RUNTIME_HOST_CACHE_TTL"))
+	dir := strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_CACHE_DIR"))
+	if dir == "" {
+		return "", ttl
+	}
+	if !filepath.IsAbs(dir) {
+		slog.Warn("runtime host cache disabled: dir must be absolute", "dir", dir)
+		return "", ttl
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		slog.Warn("runtime host cache disabled: dir not usable", "dir", dir, "error", err)
+		return "", ttl
+	}
+	return dir, ttl
+}
+
+// runtimeHostCacheTTLFromEnv parses MULTICA_RUNTIME_HOST_CACHE_TTL with the
+// same conventions as the idle TTL: Go duration, bare hours, 0/off to disable.
+func runtimeHostCacheTTLFromEnv(raw string) time.Duration {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "":
+		return runtimeHostDefaultCacheTTL
+	case "0", "off", "false", "disabled":
+		return 0
+	}
+	if d, err := time.ParseDuration(v); err == nil {
+		if d < 0 {
+			slog.Warn("runtime host cache ttl is negative; using default", "value", raw)
+			return runtimeHostDefaultCacheTTL
+		}
+		return d
+	}
+	if hours, err := strconv.ParseFloat(v, 64); err == nil {
+		if hours < 0 {
+			slog.Warn("runtime host cache ttl is negative; using default", "value", raw)
+			return runtimeHostDefaultCacheTTL
+		}
+		return time.Duration(hours * float64(time.Hour))
+	}
+	slog.Warn("runtime host cache ttl unparsable; using default", "value", raw)
+	return runtimeHostDefaultCacheTTL
+}
+
+// runtimeHostCacheBucket names the cache bucket for an image. Keying by image
+// (not by user) is what makes the cache shareable: the downloaded artefacts are
+// identical for every user on the same image, while the installed toolchain
+// binaries stay inside each container. A different image tag gets a different
+// bucket, so a CLI upgrade never reads a stale cache.
+func runtimeHostCacheBucket(image string) string {
+	sum := sha256.Sum256([]byte(image))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// runtimeHostIdleTTLFromEnv parses MULTICA_RUNTIME_HOST_IDLE_TTL. Accepts a Go
+// duration ("168h", "30m") or a bare number read as hours ("168"). "0"/"off"
+// disables reclamation. An unparsable or negative value falls back to the
+// default with one warning: a typo must never silently turn resource
+// reclamation off, nor reclaim hosts on a nonsense window.
+func runtimeHostIdleTTLFromEnv(raw string) time.Duration {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "":
+		return runtimeHostDefaultIdleTTL
+	case "0", "off", "false", "disabled":
+		return 0
+	}
+	if d, err := time.ParseDuration(v); err == nil {
+		if d < 0 {
+			slog.Warn("runtime host idle ttl is negative; using default", "value", raw)
+			return runtimeHostDefaultIdleTTL
+		}
+		return d
+	}
+	if hours, err := strconv.ParseFloat(v, 64); err == nil {
+		if hours < 0 {
+			slog.Warn("runtime host idle ttl is negative; using default", "value", raw)
+			return runtimeHostDefaultIdleTTL
+		}
+		return time.Duration(hours * float64(time.Hour))
+	}
+	slog.Warn("runtime host idle ttl unparsable; using default", "value", raw)
+	return runtimeHostDefaultIdleTTL
+}
+
 // EnsureHostsForUser provisions (or health-checks) the user's primary
-// workspace host. Called asynchronously after SSO login and by the reconciler.
+// workspace host. Called asynchronously after SSO login: a login is explicit
+// user intent, so it also revives an idle-recycled host.
 // Users without a workspace yet (fresh signup, onboarding pending) are picked
 // up by a later reconciler tick.
 func (p *RuntimeHostProvisioner) EnsureHostsForUser(ctx context.Context, userID pgtype.UUID) error {
+	return p.ensureHostsForUser(ctx, userID, true)
+}
+
+// ensureHostsForUser is the shared workspace-resolution path. reviveRecycled
+// separates user intent (login, rebuild) from the background reconciler, which
+// must NOT rebuild a host it just reclaimed for idleness.
+func (p *RuntimeHostProvisioner) ensureHostsForUser(ctx context.Context, userID pgtype.UUID, reviveRecycled bool) error {
 	workspaces, err := p.Queries.ListWorkspaces(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("list workspaces: %w", err)
@@ -335,7 +500,7 @@ func (p *RuntimeHostProvisioner) EnsureHostsForUser(ctx context.Context, userID 
 	if len(workspaces) == 0 {
 		return nil
 	}
-	return p.ensureHost(ctx, userID, workspaces[0].ID, false)
+	return p.ensureHost(ctx, userID, workspaces[0].ID, false, reviveRecycled)
 }
 
 type runtimeHostRow struct {
@@ -362,7 +527,7 @@ func (p *RuntimeHostProvisioner) readHostRow(ctx context.Context, userID, worksp
 	return &row, nil
 }
 
-func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspaceID pgtype.UUID, force bool) error {
+func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspaceID pgtype.UUID, force, reviveRecycled bool) error {
 	row, err := p.readHostRow(ctx, userID, workspaceID)
 	if err != nil {
 		return err
@@ -389,6 +554,14 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 		case runtimeHostStatusFailed:
 			if row.NextAttemptAt.Valid && row.NextAttemptAt.Time.After(time.Now()) {
 				return nil // backing off
+			}
+		case runtimeHostStatusRecycled:
+			// Reclaimed for idleness. Without this branch the row would fall
+			// through to re-provisioning and the reconciler would rebuild the
+			// container one tick after tearing it down. Only user intent
+			// (SSO login, manual rebuild) brings it back.
+			if !reviveRecycled {
+				return nil
 			}
 		}
 	}
@@ -462,6 +635,7 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 			"MULTICA_DAEMON_AUTO_RELOAD=false",
 		},
 	}
+	p.attachCacheMount(&spec)
 	if err := p.Driver.EnsureContainer(ctx, spec); err != nil {
 		p.markHostFailed(ctx, hostID)
 		return fmt.Errorf("ensure host container: %w", err)
@@ -469,6 +643,25 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 	slog.Info("runtime host container started",
 		"user_id", uuidToString(userID), "workspace_id", uuidToString(workspaceID), "host", name)
 	return nil
+}
+
+// attachCacheMount binds the image's shared download-cache bucket into the
+// host. Only downloads are shared: the installed toolchain binaries live in
+// the container's own MISE_DATA_DIR, so two users on different versions never
+// collide. A bucket that cannot be created is skipped with a warning — the
+// host still provisions, it just provisions toolchains from scratch.
+func (p *RuntimeHostProvisioner) attachCacheMount(spec *RuntimeHostContainerSpec) {
+	if p.CacheDir == "" {
+		return
+	}
+	bucket := filepath.Join(p.CacheDir, runtimeHostCacheBucket(p.Image))
+	if err := os.MkdirAll(bucket, 0o700); err != nil {
+		slog.Warn("runtime host cache bucket unavailable; provisioning without cache",
+			"bucket", bucket, "error", err)
+		return
+	}
+	spec.Mounts = append(spec.Mounts, RuntimeHostMount{Source: bucket, Target: runtimeHostCacheMountTarget})
+	spec.Env = append(spec.Env, "MULTICA_CACHE_DIR="+runtimeHostCacheMountTarget)
 }
 
 func (p *RuntimeHostProvisioner) markHostFailed(ctx context.Context, hostID pgtype.UUID) {
@@ -482,7 +675,8 @@ func (p *RuntimeHostProvisioner) markHostFailed(ctx context.Context, hostID pgty
 
 // RunReconciler is the background loop started from main.go: it provisions
 // hosts for active bindings that missed the login hook (server restart,
-// onboarding after signup) and recovers confirmed-dead containers.
+// onboarding after signup), recovers confirmed-dead containers, and reclaims
+// hosts that have gone task-idle beyond IdleTTL.
 func (p *RuntimeHostProvisioner) RunReconciler(ctx context.Context) {
 	slog.Info("runtime host reconciler started", "interval", runtimeHostReconcileTick.String())
 	p.reconcileOnce(ctx)
@@ -524,9 +718,297 @@ func (p *RuntimeHostProvisioner) reconcileOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := p.EnsureHostsForUser(ctx, id); err != nil {
+		// reviveRecycled=false: the reconciler must not undo its own reaping.
+		if err := p.ensureHostsForUser(ctx, id, false); err != nil {
 			slog.Warn("runtime host reconcile failed", "user_id", uuidToString(id), "error", err)
 		}
+	}
+	// Reclaim after provisioning so a host recreated this pass is never
+	// immediately torn down again.
+	p.recycleIdleHosts(ctx)
+	p.reclaimStaleCaches(ctx)
+}
+
+// reclaimStaleCaches removes toolchain download-cache buckets that no live
+// container has refreshed within CacheTTL.
+//
+// Liveness is a stamp file, not a directory walk: the container entrypoint
+// touches it at start and hourly thereafter, so a bucket in use stays young
+// regardless of which image tag it belongs to. The bucket for the currently
+// configured image is also stamped here, covering the window between a config
+// change and the first container start. Reading one mtime per bucket keeps a
+// tick O(buckets) instead of O(cached artefacts).
+func (p *RuntimeHostProvisioner) reclaimStaleCaches(ctx context.Context) {
+	if p.CacheDir == "" || p.CacheTTL <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(p.CacheDir)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("runtime host cache scan failed", "dir", p.CacheDir, "error", err)
+		}
+		return
+	}
+	current := runtimeHostCacheBucket(p.Image)
+	now := time.Now()
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		bucket := filepath.Join(p.CacheDir, entry.Name())
+		stamp := filepath.Join(bucket, runtimeHostCacheStamp)
+		if entry.Name() == current {
+			p.touchCacheStamp(stamp, now)
+			continue
+		}
+		last := now
+		if info, serr := os.Stat(stamp); serr == nil {
+			last = info.ModTime()
+		} else if info, ierr := entry.Info(); ierr == nil {
+			// No stamp (a bucket created before this feature, or a container
+			// that never started): fall back to the directory's own mtime.
+			last = info.ModTime()
+		}
+		if now.Sub(last) < p.CacheTTL {
+			continue
+		}
+		if err := os.RemoveAll(bucket); err != nil {
+			slog.Warn("runtime host cache reclaim failed", "bucket", bucket, "error", err)
+			continue
+		}
+		slog.Info("runtime host cache bucket reclaimed", "bucket", entry.Name(), "idle", now.Sub(last).String())
+	}
+}
+
+// touchCacheStamp refreshes a bucket's keep-alive marker. Best effort: a failed
+// stamp only makes the bucket look older, and the configured-image bucket is
+// re-stamped every tick anyway.
+func (p *RuntimeHostProvisioner) touchCacheStamp(stamp string, now time.Time) {
+	if err := os.WriteFile(stamp, []byte(now.UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		slog.Warn("runtime host cache stamp failed", "stamp", stamp, "error", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Idle reclamation (task-idle TTL; never liveness-driven).
+// ---------------------------------------------------------------------------
+
+// runtimeHostInFlightTasks is the fail-closed in-flight guard: any status the
+// terminal set does not know counts as in-flight, so a future intermediate
+// state protects its host instead of silently exposing it to teardown. Mirrors
+// isTerminalTaskStatus in agent_access.go.
+const runtimeHostInFlightTasks = `
+	SELECT EXISTS (
+		SELECT 1 FROM agent_task_queue q
+		JOIN agent_runtime ar ON ar.id = q.runtime_id
+		WHERE ar.owner_id = $1 AND ar.workspace_id = $2
+		  AND q.status NOT IN ('completed','failed','cancelled'))`
+
+// recycleIdleHosts reclaims active hosts with no task activity for IdleTTL.
+//
+// The clock is last_task_at, written by task events only. A daemon heartbeats
+// every ~15s whether or not it is doing work, so liveness must never feed this
+// clock — otherwise "idle for 7 days" could never become true and the reaper
+// would be inert.
+//
+// Two phases, deliberately ordered: claim flips the row to 'recycled' FIRST
+// (which stops ensureHost from reviving it), then teardown removes the
+// container and revokes the PAT. Removing first would leave a window where the
+// row still says 'active' while the container is gone, and the reconciler's
+// confirmed-dead path would rebuild it — undoing the reclamation.
+func (p *RuntimeHostProvisioner) recycleIdleHosts(ctx context.Context) {
+	if p.IdleTTL <= 0 {
+		return
+	}
+	p.claimIdleHosts(ctx)
+	p.teardownRecycledHosts(ctx)
+}
+
+// claimIdleHosts marks idle hosts recycled. Each candidate is probed for
+// in-flight work first, and the CAS then re-checks the idle window under the
+// row lock, so a task that started since the scan wins instead of being torn
+// down. teardownRecycledHosts re-probes before the destructive step.
+func (p *RuntimeHostProvisioner) claimIdleHosts(ctx context.Context) {
+	idleSeconds := int(p.IdleTTL / time.Second)
+	rows, err := p.DB.Query(ctx, `
+		SELECT rh.id, rh.user_id, rh.workspace_id FROM runtime_host rh
+		WHERE rh.status = 'active'
+		  AND COALESCE(rh.last_task_at, rh.updated_at) < now() - ($1::int * interval '1 second')
+		ORDER BY COALESCE(rh.last_task_at, rh.updated_at) ASC
+		LIMIT $2`, idleSeconds, runtimeHostReconcileBatch)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("runtime host idle scan failed", "error", err)
+		}
+		return
+	}
+	type idleCandidate struct {
+		ID          pgtype.UUID
+		UserID      pgtype.UUID
+		WorkspaceID pgtype.UUID
+	}
+	var candidates []idleCandidate
+	for rows.Next() {
+		var c idleCandidate
+		if err := rows.Scan(&c.ID, &c.UserID, &c.WorkspaceID); err == nil {
+			candidates = append(candidates, c)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Warn("runtime host idle scan failed", "error", err)
+		return
+	}
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		var busy bool
+		if err := p.DB.QueryRow(ctx, runtimeHostInFlightTasks, c.UserID, c.WorkspaceID).Scan(&busy); err != nil {
+			slog.Warn("runtime host idle in-flight probe failed", "host_id", uuidToString(c.ID), "error", err)
+			continue
+		}
+		if busy {
+			continue // working: not idle, whatever the task clock says
+		}
+		var claimed pgtype.UUID
+		err := p.DB.QueryRow(ctx, `
+			UPDATE runtime_host SET
+				status = 'recycled', recycled_at = now(), updated_at = now(),
+				bootstrap_secret_hash = NULL, bootstrap_expires_at = NULL
+			WHERE id = $1 AND status = 'active'
+			  AND COALESCE(last_task_at, updated_at) < now() - ($2::int * interval '1 second')
+			RETURNING id`, c.ID, idleSeconds).Scan(&claimed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // a task started, or a rebuild won the race
+		}
+		if err != nil {
+			// A missing recycled_at column (migration 785 not applied) lands
+			// here: log and skip, never disturb the provisioning path.
+			slog.Warn("runtime host idle claim failed", "host_id", uuidToString(c.ID), "error", err)
+			continue
+		}
+		slog.Info("runtime host reclaimed as idle",
+			"host_id", uuidToString(c.ID), "user_id", uuidToString(c.UserID), "idle_ttl", p.IdleTTL.String())
+	}
+}
+
+// teardownRecycledHosts removes reclaimed containers and retires their PAT.
+// host_ref IS NOT NULL is the pending-teardown marker: it is cleared only after
+// BOTH the container removal and the PAT revoke succeed, so an engine hiccup
+// self-heals on a later tick instead of leaking a container. RemoveContainer is
+// idempotent (404 counts as success), which makes the retry safe.
+func (p *RuntimeHostProvisioner) teardownRecycledHosts(ctx context.Context) {
+	rows, err := p.DB.Query(ctx, `
+		SELECT id, user_id, workspace_id, host_ref, pat_id FROM runtime_host
+		WHERE status = 'recycled' AND host_ref IS NOT NULL
+		ORDER BY updated_at ASC LIMIT $1`, runtimeHostReconcileBatch)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("runtime host teardown scan failed", "error", err)
+		}
+		return
+	}
+	type teardownRow struct {
+		ID          pgtype.UUID
+		UserID      pgtype.UUID
+		WorkspaceID pgtype.UUID
+		HostRef     pgtype.Text
+		PatID       pgtype.UUID
+	}
+	var pending []teardownRow
+	for rows.Next() {
+		var r teardownRow
+		if err := rows.Scan(&r.ID, &r.UserID, &r.WorkspaceID, &r.HostRef, &r.PatID); err == nil {
+			pending = append(pending, r)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Warn("runtime host teardown scan failed", "error", err)
+		return
+	}
+	for _, r := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		// Work may have arrived after the idle claim. Hand the host back
+		// rather than tear down a container that is now doing something; the
+		// PAT is still live at this point, so the restore is clean.
+		var busy bool
+		if err := p.DB.QueryRow(ctx, runtimeHostInFlightTasks, r.UserID, r.WorkspaceID).Scan(&busy); err != nil {
+			slog.Warn("runtime host teardown in-flight probe failed", "host_id", uuidToString(r.ID), "error", err)
+			continue
+		}
+		if busy {
+			if _, err := p.DB.Exec(ctx, `
+				UPDATE runtime_host SET status = 'active', recycled_at = NULL, updated_at = now()
+				WHERE id = $1 AND status = 'recycled'`, r.ID); err != nil {
+				slog.Warn("runtime host teardown restore failed", "host_id", uuidToString(r.ID), "error", err)
+			}
+			continue
+		}
+		if err := p.Driver.RemoveContainer(ctx, r.HostRef.String); err != nil {
+			slog.Warn("runtime host teardown failed; will retry",
+				"host_id", uuidToString(r.ID), "host", r.HostRef.String, "error", err)
+			continue
+		}
+		if r.PatID.Valid && p.Queries != nil {
+			hash, err := p.Queries.RevokePersonalAccessToken(ctx, db.RevokePersonalAccessTokenParams{
+				ID:     r.PatID,
+				UserID: r.UserID,
+			})
+			if err != nil {
+				slog.Warn("runtime host teardown PAT revoke failed; will retry",
+					"host_id", uuidToString(r.ID), "error", err)
+				continue
+			}
+			if p.PATCache != nil {
+				p.PATCache.Invalidate(ctx, hash)
+			}
+		}
+		// Retire the gateway virtual key now that the container is gone and the
+		// PAT revoked. Best effort: a gateway hiccup must not block teardown — the
+		// key has no holder and rotates on the next bootstrap — so log and proceed
+		// to finalize rather than retrying forever against an unavailable gateway.
+		if p.GatewayURL != "" {
+			if err := p.deregisterGatewayKey(ctx, r.UserID); err != nil {
+				slog.Warn("runtime host teardown gateway deregister failed; key rotates on next bootstrap",
+					"host_id", uuidToString(r.ID), "user_id", uuidToString(r.UserID), "error", err)
+			}
+		}
+		if _, err := p.DB.Exec(ctx, `
+			UPDATE runtime_host SET host_ref = NULL, pat_id = NULL, updated_at = now()
+			WHERE id = $1 AND status = 'recycled'`, r.ID); err != nil {
+			slog.Warn("runtime host teardown finalize failed", "host_id", uuidToString(r.ID), "error", err)
+			continue
+		}
+		slog.Info("runtime host torn down", "host_id", uuidToString(r.ID), "user_id", uuidToString(r.UserID))
+	}
+}
+
+// touchRuntimeHostTaskActivity records task activity on the owner's runtime
+// host. This is the ONLY writer of last_task_at: heartbeats deliberately do not
+// feed it (see recycleIdleHosts). Best-effort — a bookkeeping failure must never
+// fail a task start or a terminal callback, and with the feature off it costs
+// nothing. updated_at is left alone so the provisioning CAS's 30s
+// recent-activation guard keeps its existing meaning.
+func (h *Handler) touchRuntimeHostTaskActivity(ctx context.Context, runtimeID pgtype.UUID) {
+	if h.RuntimeHosts == nil || h.DB == nil || !runtimeID.Valid {
+		return
+	}
+	if _, err := h.DB.Exec(ctx, `
+		UPDATE runtime_host rh SET last_task_at = now()
+		FROM agent_runtime ar
+		WHERE ar.id = $1
+		  AND rh.user_id = ar.owner_id
+		  AND rh.workspace_id = ar.workspace_id
+		  AND rh.status = 'active'`, runtimeID); err != nil {
+		slog.Warn("runtime host task activity touch failed",
+			"runtime_id", uuidToString(runtimeID), "error", err)
 	}
 }
 
@@ -557,6 +1039,35 @@ func (p *RuntimeHostProvisioner) registerGatewayKey(ctx context.Context, userID 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("gateway admin returned %d: %s", resp.StatusCode, dockerErrorMessage(respBody))
+	}
+	return nil
+}
+
+// deregisterGatewayKey retires the user's virtual key on the credential gateway
+// when a host is reclaimed, so the key exits with the container instead of
+// lingering until the next bootstrap rotates it. Keyed by user_id: the server
+// never persists the virtual key (it is handed to the host at bootstrap), and
+// the gateway stores user_id UNIQUE. Idempotent — a missing user is still 200 —
+// so the best-effort call is safe to repeat.
+func (p *RuntimeHostProvisioner) deregisterGatewayKey(ctx context.Context, userID pgtype.UUID) error {
+	body, err := json.Marshal(map[string]string{"user_id": uuidToString(userID)})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, p.GatewayURL+"/admin/users", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Admin-Token", p.GatewayAdminToken)
+	resp, err := p.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("gateway admin delete returned %d: %s", resp.StatusCode, dockerErrorMessage(respBody))
 	}
 	return nil
 }
@@ -971,7 +1482,7 @@ func (h *Handler) RebuildMyRuntimeHost(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		if err := h.RuntimeHosts.ensureHost(ctx, uid, wsID, true); err != nil {
+		if err := h.RuntimeHosts.ensureHost(ctx, uid, wsID, true, true); err != nil {
 			slog.Warn("runtime host rebuild failed", "user_id", userID, "error", err)
 		}
 	}()

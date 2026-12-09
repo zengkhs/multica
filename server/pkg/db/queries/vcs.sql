@@ -16,9 +16,11 @@ WHERE id = $1;
 -- and identity in place rather than creating a duplicate row.
 INSERT INTO vcs_connection (
     workspace_id, provider, instance_url, account_login,
-    access_token_encrypted, webhook_secret_encrypted, connected_by_id
+    access_token_encrypted, webhook_secret_encrypted, connected_by_id,
+    git_username, git_token_encrypted
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, sqlc.narg('connected_by_id')
+    $1, $2, $3, $4, $5, $6, sqlc.narg('connected_by_id'),
+    $7, $8
 )
 ON CONFLICT (workspace_id, instance_url) DO UPDATE SET
     provider                 = EXCLUDED.provider,
@@ -26,6 +28,8 @@ ON CONFLICT (workspace_id, instance_url) DO UPDATE SET
     access_token_encrypted   = EXCLUDED.access_token_encrypted,
     webhook_secret_encrypted = EXCLUDED.webhook_secret_encrypted,
     connected_by_id          = EXCLUDED.connected_by_id,
+    git_username             = EXCLUDED.git_username,
+    git_token_encrypted      = EXCLUDED.git_token_encrypted,
     updated_at               = now()
 RETURNING *;
 

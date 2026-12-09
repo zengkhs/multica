@@ -151,6 +151,13 @@ type connectVCSRequest struct {
 	Provider    string `json:"provider"`
 	InstanceURL string `json:"instance_url"`
 	AccessToken string `json:"access_token"`
+	// Git credentials for clone/push operations. GitUsername is plaintext
+	// (not a secret); GitToken is encrypted with the same secretbox mechanism
+	// as AccessToken. For GitLab/Gitea/Forgejo these are often the same token
+	// as AccessToken, but separating them lets a workspace use a read-only
+	// API token for webhooks and a read-write token for git operations.
+	GitUsername string `json:"git_username"`
+	GitToken    string `json:"git_token"`
 }
 
 // ConnectVCS (POST /workspaces/{id}/vcs/connections) validates the supplied
@@ -224,6 +231,11 @@ func (h *Handler) ConnectVCS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to encrypt webhook secret")
 		return
 	}
+	gitTokenEnc, err := h.sealVCSSecret(strings.TrimSpace(req.GitToken))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encrypt git token")
+		return
+	}
 
 	var connectedBy pgtype.UUID
 	if member, ok := middleware.MemberFromContext(r.Context()); ok {
@@ -238,6 +250,8 @@ func (h *Handler) ConnectVCS(w http.ResponseWriter, r *http.Request) {
 		AccessTokenEncrypted:   tokenEnc,
 		WebhookSecretEncrypted: secretEnc,
 		ConnectedByID:          connectedBy,
+		GitUsername:            strings.TrimSpace(req.GitUsername),
+		GitTokenEncrypted:      gitTokenEnc,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save connection")

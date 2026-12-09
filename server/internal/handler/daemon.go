@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -369,6 +370,18 @@ type daemonWorkspaceReposResponse struct {
 	// CACerts carries the backend's extra CA certificates (PEM) for the
 	// daemon's git. Older daemons ignore it.
 	CACerts string `json:"ca_certs,omitempty"`
+	// GitCredentials carries decrypted git credentials from the workspace's
+	// VCS connections, keyed by instance URL host. The daemon uses these for
+	// git clone/push when present; when absent or empty for a host, git falls
+	// back to the machine's own credential helpers (gh, GCM, etc.).
+	GitCredentials map[string]daemonGitCredential `json:"git_credentials,omitempty"`
+}
+
+// daemonGitCredential is the decrypted git credential pair for one VCS
+// connection instance. Username is plaintext; token is the decrypted secret.
+type daemonGitCredential struct {
+	Username string `json:"username"`
+	Token    string `json:"token"`
 }
 
 func normalizeWorkspaceRepos(repos []RepoData) []RepoData {
@@ -417,7 +430,7 @@ func parseWorkspaceRepos(raw []byte) []RepoData {
 	return normalizeWorkspaceRepos(repos)
 }
 
-func workspaceReposResponse(workspaceID string, raw []byte, settingsRaw []byte, caCerts []byte) daemonWorkspaceReposResponse {
+func workspaceReposResponse(workspaceID string, raw []byte, settingsRaw []byte, caCerts []byte, gitCreds map[string]daemonGitCredential) daemonWorkspaceReposResponse {
 	repos := parseWorkspaceRepos(raw)
 	resp := daemonWorkspaceReposResponse{
 		WorkspaceID:  workspaceID,
@@ -427,6 +440,9 @@ func workspaceReposResponse(workspaceID string, raw []byte, settingsRaw []byte, 
 	}
 	if len(settingsRaw) > 0 {
 		resp.Settings = json.RawMessage(settingsRaw)
+	}
+	if len(gitCreds) > 0 {
+		resp.GitCredentials = gitCreds
 	}
 	return resp
 }
@@ -1124,9 +1140,9 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 	// to refetch; the list endpoint applies runtime visibility.
 	h.PublishRuntimeRefresh(req.WorkspaceID, "system", "", "register")
 
-	repoResp := workspaceReposResponse(req.WorkspaceID, ws.Repos, ws.Settings, h.cfg.GitExtraCACerts)
+	repoResp := workspaceReposResponse(req.WorkspaceID, ws.Repos, ws.Settings, h.cfg.GitExtraCACerts, h.daemonGitCredentials(r.Context(), parseUUID(req.WorkspaceID)))
 	if !h.daemonCredentialSeesWorkspaceConfig(r, req.WorkspaceID) {
-		repoResp = workspaceReposResponse(req.WorkspaceID, nil, nil, h.cfg.GitExtraCACerts)
+		repoResp = workspaceReposResponse(req.WorkspaceID, nil, nil, h.cfg.GitExtraCACerts, nil)
 	}
 
 	body := map[string]any{
@@ -1137,6 +1153,9 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if repoResp.CACerts != "" {
 		body["ca_certs"] = repoResp.CACerts
+	}
+	if len(repoResp.GitCredentials) > 0 {
+		body["git_credentials"] = repoResp.GitCredentials
 	}
 	writeJSON(w, http.StatusOK, body)
 }
@@ -1350,7 +1369,66 @@ func (h *Handler) GetDaemonWorkspaceRepos(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	writeJSON(w, http.StatusOK, workspaceReposResponse(workspaceID, ws.Repos, ws.Settings, h.cfg.GitExtraCACerts))
+	gitCreds := h.daemonGitCredentials(r.Context(), parseUUID(workspaceID))
+
+	writeJSON(w, http.StatusOK, workspaceReposResponse(workspaceID, ws.Repos, ws.Settings, h.cfg.GitExtraCACerts, gitCreds))
+}
+
+// daemonGitCredentials decrypts the git credentials stored on the workspace's
+// VCS connections and returns them keyed by instance URL host. Returns nil
+// when the VCS integration is not configured or no connections have git
+// credentials stored, so the daemon falls back to its machine's own helpers.
+func (h *Handler) daemonGitCredentials(ctx context.Context, workspaceID pgtype.UUID) map[string]daemonGitCredential {
+	if h.VCSSecretBox == nil {
+		slog.Warn("daemon git credentials: VCSSecretBox is nil")
+		return nil
+	}
+	rows, err := h.Queries.ListVCSConnectionsByWorkspace(ctx, workspaceID)
+	if err != nil {
+		slog.Warn("daemon git credentials: query failed", "error", err)
+		return nil
+	}
+	if len(rows) == 0 {
+		slog.Warn("daemon git credentials: no VCS connections found")
+		return nil
+	}
+	slog.Info("daemon git credentials: found connections", "count", len(rows))
+	creds := make(map[string]daemonGitCredential, len(rows))
+	for _, row := range rows {
+		if row.GitUsername == "" && row.GitTokenEncrypted == "" {
+			continue
+		}
+		token, err := h.openVCSSecret(row.GitTokenEncrypted)
+		if err != nil {
+			slog.Warn("daemon git credentials: failed to decrypt git token",
+				"workspace_id", uuidToString(workspaceID),
+				"connection_id", uuidToString(row.ID),
+				"error", err)
+			continue
+		}
+		host := instanceURLHost(row.InstanceUrl)
+		if host == "" {
+			continue
+		}
+		creds[host] = daemonGitCredential{
+			Username: row.GitUsername,
+			Token:    token,
+		}
+	}
+	if len(creds) == 0 {
+		return nil
+	}
+	return creds
+}
+
+// instanceURLHost extracts the host from an instance URL for credential
+// matching. Returns "" for unparseable URLs.
+func instanceURLHost(instanceURL string) string {
+	u, err := url.Parse(strings.TrimSpace(instanceURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Host
 }
 
 // daemonCredentialSeesWorkspaceConfig reports whether a daemon request may
@@ -5163,6 +5241,8 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task started", "task_id", taskID, "agent_id", uuidToString(task.AgentID))
+	// Idle-TTL clock: real work began on this host. Heartbeats never feed it.
+	h.touchRuntimeHostTaskActivity(r.Context(), task.RuntimeID)
 	resp := taskToResponse(*task, workspaceID)
 	var result struct {
 		ProcessCleanupCapability string `json:"process_cleanup_capability"`
@@ -5409,6 +5489,9 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task completed", "task_id", taskID, "agent_id", uuidToString(task.AgentID))
+	// A long run must not be reclaimed the moment it finishes: restart the
+	// idle window from the terminal event, not from the start.
+	h.touchRuntimeHostTaskActivity(r.Context(), task.RuntimeID)
 	writeJSON(w, http.StatusOK, taskToResponse(*task, workspaceID))
 }
 
@@ -6133,6 +6216,8 @@ func (h *Handler) failTask(w http.ResponseWriter, r *http.Request, taskID, works
 	}
 
 	slog.Info("task failed", "task_id", taskID, "agent_id", uuidToString(task.AgentID), "task_error", req.Error, "failure_reason", req.FailureReason)
+	// Failure is activity too; the host stays warm for the retry.
+	h.touchRuntimeHostTaskActivity(r.Context(), task.RuntimeID)
 	writeJSON(w, http.StatusOK, taskToResponse(*task, workspaceID))
 }
 

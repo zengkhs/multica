@@ -2252,6 +2252,8 @@ type VcsConnection struct {
 	AccountLogin           string             `json:"account_login"`
 	AccessTokenEncrypted   string             `json:"access_token_encrypted"`
 	WebhookSecretEncrypted string             `json:"webhook_secret_encrypted"`
+	GitUsername            string             `json:"git_username"`
+	GitTokenEncrypted      string             `json:"git_token_encrypted"`
 	ConnectedByID          pgtype.UUID        `json:"connected_by_id"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
