@@ -61,11 +61,26 @@ func init() {
 	// consume the value normally.
 	loginCmd.Flags().Lookup("token").NoOptDefVal = tokenPromptSentinel
 	loginCmd.Flags().String(callbackHostFlag, "", callbackHostFlagHelp)
+	loginCmd.Flags().Bool("manual", false, "Manual SSO login: print authorize URL, read code from stdin (for SSH-only machines and containers)")
 }
 
 func runLogin(cmd *cobra.Command, args []string) error {
 	if err := requireHumanLocalCommand("login"); err != nil {
 		return err
+	}
+	// Manual SSO login: print authorize URL, read code from stdin.
+	if manual, _ := cmd.Flags().GetBool("manual"); manual {
+		if err := runAuthLoginManual(cmd); err != nil {
+			return err
+		}
+		// Auto-discover and watch all workspaces.
+		if err := autoWatchWorkspaces(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "\nCould not auto-configure workspaces: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Run 'multica workspace list' and 'multica workspace watch <id>' to set up manually.\n")
+			return nil
+		}
+		fmt.Fprintf(os.Stderr, "\n→ Run 'multica daemon start' to start your local agent runtime.\n")
+		return nil
 	}
 	// Run the standard auth login flow.
 	if err := runAuthLogin(cmd, args); err != nil {

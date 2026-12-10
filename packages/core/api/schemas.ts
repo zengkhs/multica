@@ -1372,6 +1372,28 @@ export const EMPTY_REFRESH_SESSION_RESPONSE: RefreshSessionResponse = {
   check_again_in_seconds: 0,
 };
 
+export const RdcloudManualCreateResponseSchema = z.object({
+  login_id: z.string(),
+  authorize_url: z.string(),
+}).loose();
+
+export const EMPTY_RDCLOUD_MANUAL_CREATE_RESPONSE = {
+  login_id: "",
+  authorize_url: "",
+};
+
+export const RdcloudManualPollResponseSchema = z.object({
+  code: OptionalStringSchema,
+  code_verifier: OptionalStringSchema,
+  redirect_uri: OptionalStringSchema,
+}).loose();
+
+export const EMPTY_RDCLOUD_MANUAL_POLL_RESPONSE: {
+  code?: string;
+  code_verifier?: string;
+  redirect_uri?: string;
+} = {};
+
 export const AppConfigSchema = z.object({
   cdn_domain: z.string().default(""),
   attachment_public_url: OptionalStringSchema,

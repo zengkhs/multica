@@ -106,20 +106,34 @@ describe("startRdcloudLogin", () => {
     expect(window.location.href).toContain("?tenant=abc&client_id=");
   });
 
-  it("fails visibly without redirecting when SubtleCrypto is unavailable", async () => {
+  it("still redirects with a correct S256 challenge when SubtleCrypto is unavailable", async () => {
+    // Plain-HTTP origins (the manual-login target scenario) have no
+    // crypto.subtle; the pure-JS fallback must keep the flow working.
+    // node:crypto's webcrypto IS globalThis.crypto, so keep a direct handle
+    // on the native subtle before the override blinds it.
+    const nativeSubtle = webcrypto.subtle;
     Object.defineProperty(globalThis.crypto, "subtle", {
       configurable: true,
       value: undefined,
     });
     try {
-      expect(await startRdcloudLogin(config)).toBe(false);
-      expect(window.location.href).toBe("http://127.0.0.1:3000/login");
-      // No half-started flow may linger in storage.
-      expect(sessionStorage.getItem("multica_google_oauth_states")).toBeNull();
+      expect(await startRdcloudLogin(config)).toBe(true);
+
+      const { csrfState } = decodeRelayState();
+      const stored = peekGoogleOAuthState(csrfState);
+      expect(stored?.codeVerifier).toMatch(/^[A-Za-z0-9\-_]{43}$/);
+      const url = new URL(window.location.href);
+      const expectedChallenge = Buffer.from(
+        await nativeSubtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(stored!.codeVerifier!),
+        ),
+      ).toString("base64url");
+      expect(url.searchParams.get("code_challenge")).toBe(expectedChallenge);
     } finally {
       Object.defineProperty(globalThis.crypto, "subtle", {
         configurable: true,
-        value: webcrypto.subtle,
+        value: nativeSubtle,
       });
     }
   });

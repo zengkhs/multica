@@ -34,7 +34,7 @@ import {
   createGoogleOAuthState,
   type GoogleOAuthStateMetadata,
 } from "./google-oauth-state";
-import { startRdcloudLogin } from "./rdcloud-login";
+import { startRdcloudLogin, startRdcloudManualLogin } from "./rdcloud-login";
 
 export { validateCliCallback, formatCliCallbackHost, redirectToCliCallback };
 
@@ -315,6 +315,28 @@ export function LoginPage({
     }
   };
 
+  const handleRdcloudManualLogin = async () => {
+    if (!rdcloud) return;
+    setLoading(true);
+    setError("");
+    try {
+      const session = await startRdcloudManualLogin(rdcloud);
+      if (!session) {
+        setError(t(($) => $.web.callback.login_failed));
+        setLoading(false);
+        return;
+      }
+      // Carry the server-generated authorize URL so the manual page can
+      // display the exact PKCE + relay-state leg the user must open.
+      const qrUrl = `/auth/rdcloud/qr?login_id=${encodeURIComponent(session.loginId)}&authorize_url=${encodeURIComponent(session.authorizeUrl)}`;
+      // eslint-disable-next-line no-restricted-syntax -- the manual relay page is web-only; Desktop does not receive rdcloud config and uses `multica login --manual`.
+      window.location.href = qrUrl;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t(($) => $.web.callback.login_failed));
+      setLoading(false);
+    }
+  };
+
   // CLI confirm step
 
   if (step === "cli_confirm" && existingUser && cliCallback) {
@@ -514,6 +536,18 @@ export function LoginPage({
                 <path d="M9 12l2 2 4-4" />
               </svg>
               {t(($) => $.signin.rdcloud)}
+            </Button>
+          )}
+          {rdcloud && (
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full"
+              size="lg"
+              onClick={handleRdcloudManualLogin}
+              disabled={loading}
+            >
+              {t(($) => $.signin.rdcloud_manual)}
             </Button>
           )}
           {extra && <div className="w-full pt-1 text-center">{extra}</div>}

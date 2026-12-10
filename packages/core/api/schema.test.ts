@@ -2508,3 +2508,40 @@ describe("dashboard history limit (MUL-9490)", () => {
     }
   });
 });
+
+describe("ApiClient rdcloud manual login responses", () => {
+  it("maps create and poll payloads to camelCase", async () => {
+    const client = new ApiClient("https://api.example.test");
+    stubFetchJson({ login_id: "login-1", authorize_url: "https://sso.example.test/authorize" });
+    await expect(client.rdcloudManualCreate("challenge-1", "verifier-1")).resolves.toEqual({
+      loginId: "login-1",
+      authorizeUrl: "https://sso.example.test/authorize",
+    });
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0]?.[1]?.body))).toEqual({
+      code_challenge: "challenge-1",
+      code_verifier: "verifier-1",
+    });
+
+    stubFetchJson({ code: "code-1", code_verifier: "verifier-1", redirect_uri: "https://sso.example.test/relay" });
+    await expect(client.rdcloudManualPoll("login-1")).resolves.toEqual({
+      code: "code-1",
+      codeVerifier: "verifier-1",
+      redirectUri: "https://sso.example.test/relay",
+    });
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe(
+      "https://api.example.test/auth/rdcloud/manual-poll?login_id=login-1",
+    );
+  });
+
+  it("falls back safely when create or poll payloads are malformed", async () => {
+    const client = new ApiClient("https://api.example.test");
+    stubFetchJson({ login_id: 42, authorize_url: null });
+    await expect(client.rdcloudManualCreate("challenge-1", "verifier-1")).resolves.toEqual({
+      loginId: "",
+      authorizeUrl: "",
+    });
+
+    stubFetchJson({ code: 42, code_verifier: null, redirect_uri: false });
+    await expect(client.rdcloudManualPoll("login-1")).resolves.toEqual({});
+  });
+});

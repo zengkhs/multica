@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
@@ -818,4 +821,159 @@ func (h *Handler) persistRdcloudIdentity(ctx context.Context, user db.User, prof
 	if err != nil {
 		slog.Warn("rdcloud identity persistence failed", "user_id", uuidToString(user.ID), "error", err)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Manual login relay — server-side bridge for environments where the browser
+// callback cannot reach the requester (SSH-only machines, containers, cross-
+// device QR scan). The vendor relay only validates the callback URL FORMAT
+// (http://127.0.0.1:<port>/oauth2callback), not reachability, so a dummy
+// loopback address passes validation. The code travels via a server-side
+// pending-session store: the requester polls, the submitter posts.
+// ---------------------------------------------------------------------------
+
+// rdcloudManualLoginTTL bounds how long a pending session lives before it is
+// garbage-collected. OAuth codes are short-lived (minutes), so 10 minutes is
+// generous; the session is single-use regardless.
+const rdcloudManualLoginTTL = 10 * time.Minute
+
+// rdcloudManualSession holds the authorize-leg parameters and the PKCE
+// verifier so the code exchange can replay them when the code arrives.
+type rdcloudManualSession struct {
+	AuthURL       string
+	ClientID      string
+	RedirectURI   string
+	CodeChallenge string
+	CodeVerifier  string
+	Code          string // set by SubmitRdcloudCode; consumed once by PollRdcloudLoginResult
+	ExpiresAt     time.Time
+}
+
+var rdcloudManualSessions sync.Map // login_id (string) → *rdcloudManualSession
+
+// CreateRdcloudManualLogin starts a manual login session. The caller sends
+// the authorize-leg parameters it already computed (PKCE challenge, vendor
+// redirect_uri, etc.) plus the PKCE verifier; the server stores them and
+// returns a login_id the caller uses to poll for the code.
+func (h *Handler) CreateRdcloudManualLogin(w http.ResponseWriter, r *http.Request) {
+	clientID := os.Getenv("RDCLOUD_CLIENT_ID")
+	authURL := strings.TrimSpace(os.Getenv("RDCLOUD_AUTH_URL"))
+	redirectURI := strings.TrimSpace(os.Getenv("RDCLOUD_REDIRECT_URI"))
+	if clientID == "" || authURL == "" || redirectURI == "" {
+		writeFeatureDisabled(w, "rdcloud_login_not_configured", "srdcloud login is not configured")
+		return
+	}
+
+	var req struct {
+		CodeChallenge string `json:"code_challenge"`
+		CodeVerifier  string `json:"code_verifier"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.CodeChallenge == "" || req.CodeVerifier == "" {
+		writeError(w, http.StatusBadRequest, "code_challenge and code_verifier are required")
+		return
+	}
+
+	loginID := uuid.NewString()
+	sess := &rdcloudManualSession{
+		AuthURL:       authURL,
+		ClientID:      clientID,
+		RedirectURI:   redirectURI,
+		CodeChallenge: req.CodeChallenge,
+		CodeVerifier:  req.CodeVerifier,
+		ExpiresAt:     time.Now().Add(rdcloudManualLoginTTL),
+	}
+	rdcloudManualSessions.Store(loginID, sess)
+
+	// Build the full authorize URL for the QR page / CLI to display.
+	authorizeURL := authURL
+	if strings.Contains(authURL, "?") {
+		authorizeURL += "&"
+	} else {
+		authorizeURL += "?"
+	}
+	authorizeURL += url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"state":                 {base64.StdEncoding.EncodeToString([]byte("http://127.0.0.1:1/oauth2callback"))},
+		"code_challenge":        {req.CodeChallenge},
+		"code_challenge_method": {"S256"},
+	}.Encode()
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"login_id":      loginID,
+		"authorize_url": authorizeURL,
+	})
+}
+
+// SubmitRdcloudCode receives the authorization code from the browser (via
+// the Web QR page) and binds it to a pending login session. The requester
+// polls LoginResult to pick it up.
+func (h *Handler) SubmitRdcloudCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LoginID string `json:"login_id"`
+		Code    string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.LoginID == "" || req.Code == "" {
+		writeError(w, http.StatusBadRequest, "login_id and code are required")
+		return
+	}
+
+	v, ok := rdcloudManualSessions.Load(req.LoginID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "login session not found or expired")
+		return
+	}
+	sess := v.(*rdcloudManualSession)
+	if time.Now().After(sess.ExpiresAt) {
+		rdcloudManualSessions.Delete(req.LoginID)
+		writeError(w, http.StatusGone, "login session expired")
+		return
+	}
+	sess.Code = req.Code
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// PollRdcloudLoginResult lets the requester (Web page or CLI) check whether
+// the code has been submitted. Returns 200 with the code + verifier on first
+// successful poll; the session is consumed (deleted) so the code is single-use.
+func (h *Handler) PollRdcloudLoginResult(w http.ResponseWriter, r *http.Request) {
+	loginID := r.URL.Query().Get("login_id")
+	if loginID == "" {
+		writeError(w, http.StatusBadRequest, "login_id is required")
+		return
+	}
+
+	v, ok := rdcloudManualSessions.Load(loginID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "login session not found or expired")
+		return
+	}
+	sess := v.(*rdcloudManualSession)
+	if time.Now().After(sess.ExpiresAt) {
+		rdcloudManualSessions.Delete(loginID)
+		writeError(w, http.StatusGone, "login session expired")
+		return
+	}
+	if sess.Code == "" {
+		// Code not yet submitted; return empty so the poller keeps waiting.
+		writeJSON(w, http.StatusOK, map[string]string{})
+		return
+	}
+
+	// Consume: delete the session so the code cannot be replayed.
+	rdcloudManualSessions.Delete(loginID)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"code":          sess.Code,
+		"code_verifier": sess.CodeVerifier,
+		"redirect_uri":  sess.RedirectURI,
+	})
 }

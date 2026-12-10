@@ -33,4 +33,31 @@ describe("createPkcePair", () => {
     expect(a.verifier).not.toBe(b.verifier);
     expect(a.challenge).not.toBe(b.challenge);
   });
+
+  it("computes the same S256 challenge without SubtleCrypto (plain-HTTP origins)", async () => {
+    // node:crypto's webcrypto IS globalThis.crypto, so keep a direct handle
+    // on the native subtle before the override blinds it.
+    const nativeSubtle = webcrypto.subtle;
+    Object.defineProperty(globalThis.crypto, "subtle", {
+      configurable: true,
+      value: undefined,
+    });
+    try {
+      const { verifier, challenge } = await createPkcePair();
+      expect(verifier).toMatch(/^[A-Za-z0-9\-_]{43}$/);
+      // The pure-JS fallback must match the native digest bit-for-bit.
+      const expected = Buffer.from(
+        await nativeSubtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(verifier),
+        ),
+      ).toString("base64url");
+      expect(challenge).toBe(expected);
+    } finally {
+      Object.defineProperty(globalThis.crypto, "subtle", {
+        configurable: true,
+        value: nativeSubtle,
+      });
+    }
+  });
 });

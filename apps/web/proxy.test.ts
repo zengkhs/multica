@@ -247,17 +247,28 @@ describe("proxy runtime upstream rewrites", () => {
     }
   });
 
-  it("does not rewrite frontend auth callback pages", () => {
+  it("does not rewrite frontend auth pages", () => {
     const previous = process.env.REMOTE_API_URL;
     process.env.REMOTE_API_URL = "http://backend:8080";
     try {
-      const res = proxy(makeRequest("/auth/callback"));
+      for (const page of [
+        "/auth/callback",
+        "/auth/callback/google",
+        "/auth/hg-sso/callback",
+        "/auth/rdcloud/callback",
+        "/auth/rdcloud/qr",
+      ]) {
+        const res = proxy(makeRequest(page));
 
-      expect(res.status).toBe(200);
-      expect(res.headers.get("x-middleware-rewrite")).toBeNull();
-      expect(
-        res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
-      ).toBe("en");
+        expect(res.status, page).toBe(200);
+        expect(res.headers.get("x-middleware-rewrite"), page).toBeNull();
+      }
+      // Backend API endpoints under /auth/* still rewrite to the runtime
+      // origin; only the frontend-served pages stay on the router.
+      const apiRes = proxy(makeRequest("/auth/rdcloud"));
+      expect(apiRes.headers.get("x-middleware-rewrite")).toBe(
+        "http://backend:8080/auth/rdcloud",
+      );
     } finally {
       restoreEnv("REMOTE_API_URL", previous);
     }

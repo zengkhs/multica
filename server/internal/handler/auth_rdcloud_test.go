@@ -3,11 +3,13 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -1075,4 +1077,62 @@ func TestRdcloudLoginVendorLegacySuccess(t *testing.T) {
 			t.Fatalf("%s token did not seal the bridged business lineage: %v", tc.name, err)
 		}
 	}
+}
+
+func TestRdcloudManualLoginRelay(t *testing.T) {
+	setRdcloudTestEnv(t)
+	t.Setenv("RDCLOUD_AUTH_URL", "https://srdcloud.example.com/login/oauth/authorize?tenant=dev")
+	t.Setenv("RDCLOUD_REDIRECT_URI", "https://srdcloud.example.com/login/oauth-srdcloud-redirect")
+	h := newTestHandler(Config{})
+
+	createReq := httptest.NewRequest(http.MethodPost, "/auth/rdcloud/manual-create",
+		strings.NewReader(`{"code_challenge":"challenge-1","code_verifier":"verifier-1"}`))
+	var created struct {
+		LoginID      string `json:"login_id"`
+		AuthorizeURL string `json:"authorize_url"`
+	}
+	testutil.Call(t, h.CreateRdcloudManualLogin, createReq).Want(http.StatusOK).JSON(&created)
+	if created.LoginID == "" {
+		t.Fatal("manual create returned an empty login_id")
+	}
+	t.Cleanup(func() { rdcloudManualSessions.Delete(created.LoginID) })
+
+	authorizeURL, err := url.Parse(created.AuthorizeURL)
+	if err != nil {
+		t.Fatalf("parse authorize URL: %v", err)
+	}
+	query := authorizeURL.Query()
+	if query.Get("tenant") != "dev" || query.Get("client_id") != "test-client" ||
+		query.Get("redirect_uri") != "https://srdcloud.example.com/login/oauth-srdcloud-redirect" ||
+		query.Get("code_challenge") != "challenge-1" || query.Get("code_challenge_method") != "S256" {
+		t.Fatalf("authorize URL lost OAuth parameters: %s", created.AuthorizeURL)
+	}
+	callback, err := base64.StdEncoding.DecodeString(query.Get("state"))
+	if err != nil {
+		t.Fatalf("decode relay state: %v", err)
+	}
+	if string(callback) != "http://127.0.0.1:1/oauth2callback" {
+		t.Fatalf("relay callback = %q, want dummy loopback callback", callback)
+	}
+
+	submitReq := httptest.NewRequest(http.MethodPost, "/auth/rdcloud/manual-submit",
+		strings.NewReader(`{"login_id":"`+created.LoginID+`","code":"code-1"}`))
+	testutil.Call(t, h.SubmitRdcloudCode, submitReq).Want(http.StatusOK)
+
+	pollReq := httptest.NewRequest(http.MethodGet,
+		"/auth/rdcloud/manual-poll?login_id="+url.QueryEscape(created.LoginID), nil)
+	var polled struct {
+		Code         string `json:"code"`
+		CodeVerifier string `json:"code_verifier"`
+		RedirectURI  string `json:"redirect_uri"`
+	}
+	testutil.Call(t, h.PollRdcloudLoginResult, pollReq).Want(http.StatusOK).JSON(&polled)
+	if polled.Code != "code-1" || polled.CodeVerifier != "verifier-1" ||
+		polled.RedirectURI != "https://srdcloud.example.com/login/oauth-srdcloud-redirect" {
+		t.Fatalf("poll returned the wrong login result: %+v", polled)
+	}
+
+	replayReq := httptest.NewRequest(http.MethodGet,
+		"/auth/rdcloud/manual-poll?login_id="+url.QueryEscape(created.LoginID), nil)
+	testutil.Call(t, h.PollRdcloudLoginResult, replayReq).Want(http.StatusNotFound)
 }

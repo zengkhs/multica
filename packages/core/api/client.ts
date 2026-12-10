@@ -405,6 +405,10 @@ import {
   type RefreshSessionResponse,
   RefreshSessionResponseSchema,
   EMPTY_REFRESH_SESSION_RESPONSE,
+  RdcloudManualCreateResponseSchema,
+  EMPTY_RDCLOUD_MANUAL_CREATE_RESPONSE,
+  RdcloudManualPollResponseSchema,
+  EMPTY_RDCLOUD_MANUAL_POLL_RESPONSE,
   IssueTableFacetsResponseSchema,
   IssueTableGroupsResponseSchema,
   IssueTableRowsResponseSchema,
@@ -1511,6 +1515,57 @@ export class ApiClient {
         ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
     });
+  }
+
+  /** Manual login relay — create a pending session for environments where
+   *  the browser callback cannot reach the requester. */
+  async rdcloudManualCreate(
+    codeChallenge: string,
+    codeVerifier: string,
+  ): Promise<{ loginId: string; authorizeUrl: string }> {
+    const raw = await this.fetch<unknown>("/auth/rdcloud/manual-create", {
+      method: "POST",
+      body: JSON.stringify({ code_challenge: codeChallenge, code_verifier: codeVerifier }),
+    });
+    const resp = parseWithFallback(
+      raw,
+      RdcloudManualCreateResponseSchema,
+      EMPTY_RDCLOUD_MANUAL_CREATE_RESPONSE,
+      { endpoint: "POST /auth/rdcloud/manual-create" },
+    );
+    return { loginId: resp.login_id, authorizeUrl: resp.authorize_url };
+  }
+
+  /** Submit the authorization code obtained from the browser. */
+  async rdcloudManualSubmit(
+    loginId: string,
+    code: string,
+  ): Promise<void> {
+    await this.fetch("/auth/rdcloud/manual-submit", {
+      method: "POST",
+      body: JSON.stringify({ login_id: loginId, code }),
+    });
+  }
+
+  /** Poll for the submitted code and return the PKCE exchange parameters
+   *  once they are available. */
+  async rdcloudManualPoll(
+    loginId: string,
+  ): Promise<{ code?: string; codeVerifier?: string; redirectUri?: string }> {
+    const raw = await this.fetch<unknown>(`/auth/rdcloud/manual-poll?login_id=${encodeURIComponent(loginId)}`, {
+      method: "GET",
+    });
+    const resp = parseWithFallback(
+      raw,
+      RdcloudManualPollResponseSchema,
+      EMPTY_RDCLOUD_MANUAL_POLL_RESPONSE,
+      { endpoint: "GET /auth/rdcloud/manual-poll" },
+    );
+    return {
+      code: resp.code,
+      codeVerifier: resp.code_verifier,
+      redirectUri: resp.redirect_uri,
+    };
   }
 
   /** srdcloud token lifecycle — read-only view of the central refresher's

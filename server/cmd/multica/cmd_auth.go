@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -597,5 +599,142 @@ func runAuthLogout(cmd *cobra.Command, _ []string) error {
 	}
 
 	fmt.Fprintln(os.Stderr, "Token removed. You are now logged out.")
+	return nil
+}
+
+// runAuthLoginManual implements the manual SSO login flow for environments
+// where the browser callback cannot reach the CLI (SSH-only machines,
+// containers, cross-device QR scan). The vendor relay only validates the
+// callback URL FORMAT (http://127.0.0.1:<port>/oauth2callback), not
+// reachability, so a dummy loopback address passes validation. The user
+// opens the authorize URL in any browser, completes login, and the vendor
+// relay redirects to the dummy address — the browser shows an error but
+// the code is visible in the URL bar. The user copies it and pastes here.
+func runAuthLoginManual(cmd *cobra.Command) error {
+	if err := requireHumanLocalCommand("login --manual"); err != nil {
+		return err
+	}
+	serverURL := resolveHumanServerURL(cmd)
+
+	// Fetch rdcloud config from /api/config.
+	client := cli.NewAPIClient(serverURL, "", "")
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+	var config struct {
+		RdcloudClientID    string `json:"rdcloud_client_id"`
+		RdcloudAuthURL     string `json:"rdcloud_auth_url"`
+		RdcloudRedirectURI string `json:"rdcloud_redirect_uri"`
+	}
+	if err := client.GetJSON(ctx, "/api/config", &config); err != nil {
+		return fmt.Errorf("failed to fetch rdcloud config: %w", err)
+	}
+	if config.RdcloudClientID == "" || config.RdcloudAuthURL == "" || config.RdcloudRedirectURI == "" {
+		return fmt.Errorf("rdcloud SSO is not configured on this server")
+	}
+
+	// Generate PKCE pair (RFC 7636 S256).
+	verifierBytes := make([]byte, 32)
+	if _, err := rand.Read(verifierBytes); err != nil {
+		return fmt.Errorf("failed to generate PKCE verifier: %w", err)
+	}
+	verifier := base64.RawURLEncoding.EncodeToString(verifierBytes)
+	challengeSum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
+
+	// Build authorize URL with dummy callback (http://127.0.0.1:1/oauth2callback).
+	// The vendor relay only validates the callback URL format, not reachability.
+	authorizeURL := config.RdcloudAuthURL
+	if strings.Contains(authorizeURL, "?") {
+		authorizeURL += "&"
+	} else {
+		authorizeURL += "?"
+	}
+	params := url.Values{
+		"client_id":             {config.RdcloudClientID},
+		"redirect_uri":          {config.RdcloudRedirectURI},
+		"response_type":         {"code"},
+		"state":                 {base64.StdEncoding.EncodeToString([]byte("http://127.0.0.1:1/oauth2callback"))},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	authorizeURL += params.Encode()
+
+	// Print instructions.
+	fmt.Fprintln(os.Stderr, "研发云 SSO 手动登录")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintf(os.Stderr, "请在浏览器中打开以下链接完成登录：\n  %s\n", authorizeURL)
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "登录完成后，浏览器会跳转到一个无法访问的地址。")
+	fmt.Fprintln(os.Stderr, "请从浏览器地址栏中复制 code 参数的值，粘贴到下方：")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Print("code> ")
+
+	// Read code from stdin.
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		return fmt.Errorf("no input")
+	}
+	code := strings.TrimSpace(scanner.Text())
+	if code == "" {
+		return fmt.Errorf("code is required")
+	}
+
+	// Exchange code for tokens via the existing /auth/rdcloud endpoint.
+	var loginData struct {
+		Token string `json:"token"`
+		User  struct {
+			Name  string `json:"name"`
+			Email string `json:"email"`
+		} `json:"user"`
+	}
+	if err := client.PostJSON(ctx, "/auth/rdcloud", map[string]any{
+		"code":          code,
+		"redirect_uri":  config.RdcloudRedirectURI,
+		"code_verifier": verifier,
+	}, &loginData); err != nil {
+		return cli.WithUserMessageUnlessNetwork("登录失败：无法交换授权码。请检查 code 是否正确，然后重试。", err)
+	}
+
+	// Create PAT from JWT (same as browser flow).
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "unknown"
+	}
+	patClient := cli.NewAPIClient(serverURL, "", loginData.Token)
+	var patResp struct {
+		Token string `json:"token"`
+	}
+	if err := patClient.PostJSON(ctx, "/api/tokens", map[string]any{
+		"name":            fmt.Sprintf("CLI (%s)", hostname),
+		"expires_in_days": 90,
+	}, &patResp); err != nil {
+		return cli.WithUserMessageUnlessNetwork("登录完成但无法创建 CLI 令牌。请重试。", err)
+	}
+
+	// Verify PAT works.
+	verifyClient := cli.NewAPIClient(serverURL, "", patResp.Token)
+	var me struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+	if err := verifyClient.GetJSON(ctx, "/api/me", &me); err != nil {
+		return cli.WithUserMessageUnlessNetwork("登录完成但令牌验证失败。请重试。", err)
+	}
+
+	// Save config.
+	profile := resolveProfile(cmd)
+	cfg, _ := cli.LoadCLIConfigForProfile(profile)
+	cfg.WorkspaceID = ""
+	cfg.Token = patResp.Token
+	cfg.ServerURL = serverURL
+	appURL := tryResolveAppURL(cmd)
+	if appURL != "" {
+		cfg.AppURL = appURL
+	}
+	if err := cli.SaveCLIConfigForProfile(cfg, profile); err != nil {
+		return fmt.Errorf("failed to save config: %w", err)
+	}
+
+	fmt.Fprintf(os.Stderr, "\n登录成功！用户：%s (%s)\n令牌已保存。\n", me.Name, me.Email)
 	return nil
 }

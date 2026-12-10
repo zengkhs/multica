@@ -1772,6 +1772,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.With(authVerifyRL).Post("/auth/verify-code", h.VerifyCode)
 	r.With(authRL).Post("/auth/google", h.GoogleLogin)
 	r.With(authRL).Post("/auth/rdcloud", h.RdcloudLogin)
+	r.With(authRL).Post("/auth/rdcloud/manual-create", h.CreateRdcloudManualLogin)
+	r.Post("/auth/rdcloud/manual-submit", h.SubmitRdcloudCode)
+	r.With(authRL).Get("/auth/rdcloud/manual-poll", h.PollRdcloudLoginResult)
 	r.Post("/auth/logout", h.Logout)
 
 	// Public API

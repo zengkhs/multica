@@ -146,11 +146,25 @@ export function runtimeRewriteDestination(
   return undefined;
 }
 
+// Frontend-served auth pages: the backend rewrite below would 404 them at
+// the Next.js router, so they stay on the frontend origin. Everything else
+// under /auth/* is a backend API endpoint (send-code, verify-code, google,
+// rdcloud, logout, ...) that same-origin callers reach through this proxy.
+const FRONTEND_AUTH_PAGE_PREFIXES = [
+  "/auth/callback",
+  "/auth/hg-sso/callback",
+  "/auth/rdcloud/callback",
+  "/auth/rdcloud/qr",
+];
+
 function isBackendAuthPath(pathname: string): boolean {
-  if (pathname === "/auth/callback") return false;
-  if (pathname.startsWith("/auth/callback/")) return false;
-  if (pathname === "/auth/hg-sso/callback") return false;
-  if (pathname.startsWith("/auth/hg-sso/callback/")) return false;
+  if (
+    FRONTEND_AUTH_PAGE_PREFIXES.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+    )
+  ) {
+    return false;
+  }
   return pathname === "/auth" || pathname.startsWith("/auth/");
 }
 

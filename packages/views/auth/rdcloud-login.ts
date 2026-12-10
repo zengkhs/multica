@@ -3,6 +3,7 @@ import {
   type GoogleOAuthStateMetadata,
 } from "./google-oauth-state";
 import { createPkcePair } from "./pkce";
+import { api } from "@multica/core/api";
 
 /** The public half of the operator's srdcloud unified-auth config, as
  *  published by /api/config. The client secret never reaches the browser.
@@ -77,4 +78,76 @@ export async function startRdcloudLogin(
   // eslint-disable-next-line no-restricted-syntax -- web OAuth redirect to the operator-configured unified-auth endpoint
   window.location.href = `${config.authUrl}${config.authUrl.includes("?") ? "&" : "?"}${params}`;
   return true;
+}
+
+/**
+ * Manual login relay — for environments where the browser callback cannot
+ * reach the requester (SSH-only machines, containers, cross-device QR scan).
+ *
+ * Instead of auto-redirecting, this:
+ * 1. Generates a PKCE pair and POSTs the challenge + verifier to the server.
+ * 2. Returns a login_id and the full authorize URL for display.
+ * 3. The caller (QR page or CLI) shows the URL; the user opens it in any
+ *    browser, completes login, and the vendor relay redirects to a dummy
+ *    loopback address (http://127.0.0.1:1/oauth2callback?code=xxx).
+ * 4. The user copies the code and submits it via submitManualCode.
+ * 5. The original requester polls pollManualCode until the code arrives.
+ *
+ * Returns null when SubtleCrypto is unavailable (non-secure context).
+ */
+export interface RdcloudManualLoginSession {
+  loginId: string;
+  authorizeUrl: string;
+  codeVerifier: string;
+  redirectUri: string;
+}
+
+export async function startRdcloudManualLogin(
+  config: RdcloudAuthorizeConfig,
+): Promise<RdcloudManualLoginSession | null> {
+  let pkce;
+  try {
+    pkce = await createPkcePair();
+  } catch {
+    return null;
+  }
+  const resp = await api.rdcloudManualCreate(pkce.challenge, pkce.verifier);
+  if (!resp.loginId || !resp.authorizeUrl) return null;
+  return {
+    loginId: resp.loginId,
+    authorizeUrl: resp.authorizeUrl,
+    codeVerifier: pkce.verifier,
+    redirectUri: config.redirectUri,
+  };
+}
+
+/** Submit the authorization code obtained from the browser (after the vendor
+ *  relay redirects to the dummy loopback address). */
+export async function submitRdcloudManualCode(
+  loginId: string,
+  code: string,
+): Promise<void> {
+  await api.rdcloudManualSubmit(loginId, code);
+}
+
+/** Poll for the submitted code. Resolves with code + verifier + redirect_uri
+ *  once available; rejects on timeout or session expiry. */
+export async function pollRdcloudManualCode(
+  loginId: string,
+  timeoutMs = 5 * 60 * 1000,
+  intervalMs = 2000,
+): Promise<{ code: string; codeVerifier: string; redirectUri: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const resp = await api.rdcloudManualPoll(loginId);
+    if (resp.code) {
+      return {
+        code: resp.code,
+        codeVerifier: resp.codeVerifier ?? "",
+        redirectUri: resp.redirectUri ?? "",
+      };
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error("timed out waiting for authorization code");
 }

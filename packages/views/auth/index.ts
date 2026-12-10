@@ -21,3 +21,9 @@ export type {
 export { createPkcePair } from "./pkce";
 export type { PkcePair } from "./pkce";
 export { useLogout } from "./use-logout";
+export {
+  startRdcloudManualLogin,
+  submitRdcloudManualCode,
+  pollRdcloudManualCode,
+} from "./rdcloud-login";
+export type { RdcloudManualLoginSession } from "./rdcloud-login";
