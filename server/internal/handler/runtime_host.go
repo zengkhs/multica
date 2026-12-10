@@ -204,7 +204,7 @@ func dockerErrorMessage(body []byte) string {
 }
 
 func (d *DockerDriver) removeByName(ctx context.Context, name string) error {
-	status, body, err := d.do(ctx, http.MethodDelete, "/v1.43/containers/"+url.PathEscape(name)+"?force=true&v=true", nil)
+	status, body, err := d.do(ctx, http.MethodDelete, "/v1.41/containers/"+url.PathEscape(name)+"?force=true&v=true", nil)
 	if err != nil {
 		return err
 	}
@@ -233,7 +233,7 @@ func (d *DockerDriver) EnsureContainer(ctx context.Context, spec RuntimeHostCont
 		"Labels":     spec.Labels,
 		"HostConfig": hostConfig,
 	}
-	createPath := "/v1.43/containers/create?name=" + url.QueryEscape(spec.Name)
+	createPath := "/v1.41/containers/create?name=" + url.QueryEscape(spec.Name)
 	var created struct {
 		Id string `json:"Id"`
 	}
@@ -257,7 +257,7 @@ func (d *DockerDriver) EnsureContainer(ctx context.Context, spec RuntimeHostCont
 	if err := json.Unmarshal(respBody, &created); err != nil || created.Id == "" {
 		return fmt.Errorf("docker create %s: malformed response", spec.Name)
 	}
-	status, respBody, err = d.do(ctx, http.MethodPost, "/v1.43/containers/"+created.Id+"/start", nil)
+	status, respBody, err = d.do(ctx, http.MethodPost, "/v1.41/containers/"+created.Id+"/start", nil)
 	if err != nil {
 		return err
 	}
@@ -268,7 +268,7 @@ func (d *DockerDriver) EnsureContainer(ctx context.Context, spec RuntimeHostCont
 }
 
 func (d *DockerDriver) ContainerRunning(ctx context.Context, name string) (bool, error) {
-	status, body, err := d.do(ctx, http.MethodGet, "/v1.43/containers/"+url.PathEscape(name)+"/json", nil)
+	status, body, err := d.do(ctx, http.MethodGet, "/v1.41/containers/"+url.PathEscape(name)+"/json", nil)
 	if err != nil {
 		return false, err
 	}
