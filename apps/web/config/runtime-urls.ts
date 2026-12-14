@@ -139,6 +139,12 @@ export function runtimeRewriteDestination(
   if (pathname === "/health") {
     return appendPath(remoteApiUrl, "/health");
   }
+  if (pathname === "/mcp" || isWorkspaceMcpPath(pathname)) {
+    return appendPath(remoteApiUrl, pathname);
+  }
+  if (isBackendOAuthPath(pathname)) {
+    return appendPath(remoteApiUrl, pathname);
+  }
   if (isBackendAuthPath(pathname)) {
     return appendPath(remoteApiUrl, pathname);
   }
@@ -156,6 +162,26 @@ const FRONTEND_AUTH_PAGE_PREFIXES = [
   "/auth/rdcloud/callback",
   "/auth/rdcloud/qr",
 ];
+
+function isWorkspaceMcpPath(pathname: string): boolean {
+  return /^\/w\/[^/]+\/mcp$/.test(pathname);
+}
+
+function isBackendOAuthPath(pathname: string): boolean {
+  if (
+    pathname === "/.well-known/oauth-protected-resource" ||
+    pathname.startsWith("/.well-known/oauth-protected-resource/") ||
+    pathname === "/.well-known/oauth-authorization-server" ||
+    pathname === "/.well-known/openid-configuration"
+  ) {
+    return true;
+  }
+  return (
+    pathname === "/oauth/register" ||
+    pathname === "/oauth/token" ||
+    pathname === "/oauth/revoke"
+  );
+}
 
 function isBackendAuthPath(pathname: string): boolean {
   if (
