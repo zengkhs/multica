@@ -114,7 +114,11 @@ func smtpAuthWithFallback(c smtpAuthClient, host, username, password string) (bo
 	}
 
 	msg := strings.ToLower(plainErr.Error())
-	if !strings.Contains(msg, "unrecognized authentication type") && !strings.Contains(msg, "504 5.7.4") {
+	// Some enterprise relays (e.g. China Telecom mail gateways) advertise AUTH
+	// but reject AUTH PLAIN with 504 "this command is not implemented", only
+	// implementing LOGIN. Treat any "not implemented" style rejection as a
+	// fallback trigger, same as the Gmail-relay variants below.
+	if !strings.Contains(msg, "unrecognized authentication type") && !strings.Contains(msg, "504 5.7.4") && !strings.Contains(msg, "not implemented") {
 		return false, plainErr
 	}
 
