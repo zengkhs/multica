@@ -338,13 +338,15 @@ type K8sDriver struct {
 // namespace defaults to "default".
 func NewK8sDriver(host, token, namespace string) *K8sDriver {
 	d := &K8sDriver{
+		// Default client always exists: a nil client would panic on the first
+		// API call instead of surfacing a clean error.
+		client:    &http.Client{Timeout: 30 * time.Second},
 		namespace:   namespace,
 		waitTimeout: runtimeHostK8sWaitTimeout,
 	}
 	if host != "" {
 		d.host = host
 		d.token = token
-		d.client = &http.Client{Timeout: 30 * time.Second}
 		return d
 	}
 	host, token = k8sInClusterToken()
@@ -355,7 +357,8 @@ func NewK8sDriver(host, token, namespace string) *K8sDriver {
 	// In-cluster: verify the API server against the cluster CA injected into
 	// every pod. The system roots do not trust the internal CA, so skipping
 	// verification is not an option — a misconfigured trust chain here would
-	// silently accept any certificate on this channel.
+	// silently accept any certificate on this channel. A missing/unreadable
+	// CA keeps the default client: calls then fail with a clean TLS error.
 	if pool, err := k8sInClusterCAPool(); err == nil {
 		d.client = &http.Client{
 			Timeout: 30 * time.Second,
@@ -363,6 +366,9 @@ func NewK8sDriver(host, token, namespace string) *K8sDriver {
 				TLSClientConfig: &tls.Config{RootCAs: pool},
 			},
 		}
+	} else {
+		slog.Warn("k8s driver: cluster CA unavailable; API calls will fail TLS verification",
+			"error", err)
 	}
 	return d
 }
