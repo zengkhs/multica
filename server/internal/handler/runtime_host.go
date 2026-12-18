@@ -306,17 +306,26 @@ func (d *DockerDriver) RemoveContainer(ctx context.Context, name string) error {
 //
 // The backend ServiceAccount needs pods create/get/list/delete in the target
 // namespace; deployments using this driver must grant it (the docker socket
-// mount is no longer involved). Docker-only spec fields have no k8s
-// counterpart: Network (pods use cluster networking) is ignored, and Mounts
-// bind host paths that do not exist in a pod — each mount becomes an
-// ephemeral emptyDir volume, so MULTICA_CACHE_DIR still resolves inside the
-// pod but does not share buckets across hosts. Persistent cache in k8s
-// deployments is a deployment-layer concern (PVC), not a driver concern.
+// mount is no longer involved). Docker-only spec fields map as follows:
+// Network is ignored (pods use cluster networking), ExtraHosts become pod
+// hostAliases, and Mounts bind host paths that do not exist in a pod — each
+// mount becomes an ephemeral emptyDir volume, so MULTICA_CACHE_DIR still
+// resolves inside the pod but does not share buckets across hosts. Setting
+// CachePVC backs the shared cache mount with a ReadWriteMany claim instead;
+// any other persistent storage remains a deployment-layer concern.
 type K8sDriver struct {
 	client    *http.Client
 	host      string // API server base URL, e.g. https://10.96.0.1:443
 	token     string // bearer token; empty means unauthenticated
 	namespace string
+	// CachePVC, when set, backs the shared toolchain-cache mount with this
+	// claim instead of an ephemeral emptyDir. The claim must be ReadWriteMany
+	// so hosts on different nodes share one bucket set.
+	CachePVC string
+	// NodeSelector pins runtime pods to matching nodes (gray rollout: keep
+	// hosts on nodes with verified registry access, mirroring the docker
+	// driver's single-host placement). Nil schedules anywhere.
+	NodeSelector map[string]string
 	// waitTimeout bounds the pod-scheduling wait inside EnsureContainer.
 	// Zero selects runtimeHostK8sWaitTimeout; tests shorten it.
 	waitTimeout time.Duration
@@ -414,8 +423,20 @@ type k8sVolumeMount struct {
 }
 
 type k8sVolume struct {
-	Name     string `json:"name"`
-	EmptyDir *struct{} `json:"emptyDir,omitempty"`
+	Name     string              `json:"name"`
+	EmptyDir *struct{}           `json:"emptyDir,omitempty"`
+	PVC      *k8sPVCVolumeSource `json:"persistentVolumeClaim,omitempty"`
+}
+
+// k8sPVCVolumeSource mounts a pre-provisioned claim (shared toolchain cache).
+type k8sPVCVolumeSource struct {
+	ClaimName string `json:"claimName"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+type k8sHostAlias struct {
+	IP        string   `json:"ip"`
+	Hostnames []string `json:"hostnames"`
 }
 
 type k8sContainer struct {
@@ -433,9 +454,11 @@ type k8sPodCreate struct {
 		Labels map[string]string `json:"labels,omitempty"`
 	} `json:"metadata"`
 	Spec struct {
-		RestartPolicy string         `json:"restartPolicy"`
-		Containers    []k8sContainer `json:"containers"`
-		Volumes       []k8sVolume    `json:"volumes,omitempty"`
+		RestartPolicy string            `json:"restartPolicy"`
+		Containers    []k8sContainer    `json:"containers"`
+		Volumes       []k8sVolume       `json:"volumes,omitempty"`
+		HostAliases   []k8sHostAlias    `json:"hostAliases,omitempty"`
+		NodeSelector  map[string]string `json:"nodeSelector,omitempty"`
 	} `json:"spec"`
 }
 
@@ -446,6 +469,43 @@ func k8sVolumeName(mountPath string) string {
 		s = "root"
 	}
 	return "mount-" + s
+}
+
+// k8sHostAliases converts docker-style "host:ip" ExtraHosts entries into pod
+// hostAliases, grouping hostnames by IP and skipping malformed entries.
+func k8sHostAliases(extraHosts []string) []k8sHostAlias {
+	var out []k8sHostAlias
+	idx := map[string]int{}
+	for _, entry := range extraHosts {
+		host, ip, ok := strings.Cut(entry, ":")
+		if !ok || host == "" || ip == "" {
+			continue
+		}
+		if i, seen := idx[ip]; seen {
+			out[i].Hostnames = append(out[i].Hostnames, host)
+			continue
+		}
+		idx[ip] = len(out)
+		out = append(out, k8sHostAlias{IP: ip, Hostnames: []string{host}})
+	}
+	return out
+}
+
+// k8sNodeSelector parses "k=v,k2=v2" into a pod nodeSelector. Malformed or
+// empty entries are skipped; an empty result returns nil (schedule anywhere).
+func k8sNodeSelector(raw string) map[string]string {
+	out := map[string]string{}
+	for _, entry := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(entry, "=")
+		if k = strings.TrimSpace(k); !ok || k == "" || strings.TrimSpace(v) == "" {
+			continue
+		}
+		out[k] = strings.TrimSpace(v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (d *K8sDriver) removePod(ctx context.Context, name string) error {
@@ -472,6 +532,8 @@ func (d *K8sDriver) EnsureContainer(ctx context.Context, spec RuntimeHostContain
 		pod.Metadata.Labels = map[string]string{}
 	}
 	pod.Spec.RestartPolicy = "Never"
+	pod.Spec.HostAliases = k8sHostAliases(spec.ExtraHosts)
+	pod.Spec.NodeSelector = d.NodeSelector
 	c := k8sContainer{Name: "runtime-host", Image: spec.Image}
 	for _, e := range spec.Env {
 		name, value, _ := strings.Cut(e, "=")
@@ -484,7 +546,11 @@ func (d *K8sDriver) EnsureContainer(ctx context.Context, spec RuntimeHostContain
 			continue
 		}
 		seenVolumes[vname] = true
-		pod.Spec.Volumes = append(pod.Spec.Volumes, k8sVolume{Name: vname, EmptyDir: &struct{}{}})
+		vol := k8sVolume{Name: vname, EmptyDir: &struct{}{}}
+		if m.Target == runtimeHostCacheMountTarget && d.CachePVC != "" {
+			vol = k8sVolume{Name: vname, PVC: &k8sPVCVolumeSource{ClaimName: d.CachePVC, ReadOnly: m.ReadOnly}}
+		}
+		pod.Spec.Volumes = append(pod.Spec.Volumes, vol)
 		c.VolumeMounts = append(c.VolumeMounts, k8sVolumeMount{Name: vname, MountPath: m.Target, ReadOnly: m.ReadOnly})
 	}
 	pod.Spec.Containers = []k8sContainer{c}
@@ -586,7 +652,7 @@ func (d *K8sDriver) RemoveContainer(ctx context.Context, name string) error {
 	return d.removePod(ctx, name)
 }
 
-// RuntimeHostProvisioner owns the docker-side lifecycle. nil on the Handler
+// RuntimeHostProvisioner owns the container lifecycle. nil on the Handler
 // means the feature is off and every call site stays inert.
 type RuntimeHostProvisioner struct {
 	DB                dbExecutor
@@ -594,6 +660,15 @@ type RuntimeHostProvisioner struct {
 	PATCache          *auth.PATCache
 	Driver            RuntimeHostDriver
 	DriverName        string // 'docker' | 'k8s' — persisted in runtime_host.driver
+	// FallbackDriver serves existing rows provisioned with the OTHER engine
+	// during a gray rollout: switching the default driver must not tear down
+	// live hosts. Automatic paths keep a row on its recorded driver; only
+	// user intent (force rebuild, recycled-host revival) adopts the default.
+	FallbackDriver     RuntimeHostDriver
+	FallbackDriverName string
+	// CachePVC mirrors K8sDriver.CachePVC for the mount decision in
+	// attachCacheMount (k8s only; empty elsewhere).
+	CachePVC string
 	Image             string
 	Network           string
 	ServerURL         string // host → server base URL (container network)
@@ -635,9 +710,27 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 			os.Getenv("MULTICA_RUNTIME_HOST_K8S_TOKEN"),
 			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NAMESPACE")),
 		)
+		driverImpl.(*K8sDriver).NodeSelector = k8sNodeSelector(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NODE_SELECTOR"))
 	default:
 		slog.Warn("runtime host provisioning disabled: unknown driver", "driver", driver)
 		return nil
+	}
+	// Gray rollout: keep the other engine available so existing rows stay on
+	// the driver they were provisioned with until rebuilt or recycled.
+	var fallback RuntimeHostDriver
+	fallbackName := ""
+	switch driver {
+	case "docker":
+		fallback = NewK8sDriver(
+			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_HOST")),
+			os.Getenv("MULTICA_RUNTIME_HOST_K8S_TOKEN"),
+			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NAMESPACE")),
+		)
+		fallback.(*K8sDriver).NodeSelector = k8sNodeSelector(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NODE_SELECTOR"))
+		fallbackName = "k8s"
+	case "k8s":
+		fallback = NewDockerDriver(os.Getenv("MULTICA_RUNTIME_HOST_SOCKET"))
+		fallbackName = "docker"
 	}
 	image := strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_IMAGE"))
 	serverURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_SERVER_URL")), "/")
@@ -672,15 +765,29 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 	}
 	idleTTL := runtimeHostIdleTTLFromEnv(os.Getenv("MULTICA_RUNTIME_HOST_IDLE_TTL"))
 	cacheDir, cacheTTL := runtimeHostCacheConfigFromEnv()
+	cachePVC := ""
+	if driver == "k8s" {
+		cachePVC = strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_CACHE_PVC"))
+		if cachePVC != "" {
+			driverImpl.(*K8sDriver).CachePVC = cachePVC
+			// The claim lives in the cluster, not on the server's filesystem:
+			// the host-side bucket reaper cannot manage it and must stay off.
+			cacheDir = ""
+		}
+	}
 	slog.Info("runtime host provisioning enabled",
 		"driver", driver, "image", image, "network", network, "gateway_configured", gatewayURL != "",
-		"idle_ttl", idleTTL.String(), "cache_dir", cacheDir, "cache_ttl", cacheTTL.String())
+		"idle_ttl", idleTTL.String(), "cache_dir", cacheDir, "cache_ttl", cacheTTL.String(),
+		"cache_pvc", cachePVC)
 	return &RuntimeHostProvisioner{
 		DB:                h.DB,
 		Queries:           h.Queries,
 		PATCache:          h.PATCache,
-		Driver:            driverImpl,
-		DriverName:        driver,
+		Driver:             driverImpl,
+		DriverName:         driver,
+		FallbackDriver:     fallback,
+		FallbackDriverName: fallbackName,
+		CachePVC:           cachePVC,
 		Image:             image,
 		Network:           network,
 		ServerURL:         serverURL,
@@ -815,14 +922,15 @@ type runtimeHostRow struct {
 	BootstrapExpiresAt pgtype.Timestamptz
 	NextAttemptAt      pgtype.Timestamptz
 	PatID              pgtype.UUID
+	Driver             pgtype.Text
 }
 
 func (p *RuntimeHostProvisioner) readHostRow(ctx context.Context, userID, workspaceID pgtype.UUID) (*runtimeHostRow, error) {
 	var row runtimeHostRow
 	err := p.DB.QueryRow(ctx, `
-		SELECT id, host_ref, status, bootstrap_expires_at, next_attempt_at, pat_id
+		SELECT id, host_ref, status, bootstrap_expires_at, next_attempt_at, pat_id, driver
 		FROM runtime_host WHERE user_id = $1 AND workspace_id = $2`,
-		userID, workspaceID).Scan(&row.ID, &row.HostRef, &row.Status, &row.BootstrapExpiresAt, &row.NextAttemptAt, &row.PatID)
+		userID, workspaceID).Scan(&row.ID, &row.HostRef, &row.Status, &row.BootstrapExpiresAt, &row.NextAttemptAt, &row.PatID, &row.Driver)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -832,16 +940,30 @@ func (p *RuntimeHostProvisioner) readHostRow(ctx context.Context, userID, worksp
 	return &row, nil
 }
 
+// driverForRow keeps an existing host on the engine it was provisioned with
+// (gray rollout). adoptDefault marks user intent — a forced rebuild or the
+// revival of an idle-recycled host — which migrates the row to the configured
+// default driver. Unknown/legacy driver values fall back to the default.
+func (p *RuntimeHostProvisioner) driverForRow(row *runtimeHostRow, adoptDefault bool) (RuntimeHostDriver, string) {
+	if !adoptDefault && row != nil && row.Driver.Valid && row.Driver.String != "" &&
+		row.Driver.String != p.DriverName && p.FallbackDriver != nil && row.Driver.String == p.FallbackDriverName {
+		return p.FallbackDriver, p.FallbackDriverName
+	}
+	return p.Driver, p.DriverName
+}
+
 func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspaceID pgtype.UUID, force, reviveRecycled bool) error {
 	row, err := p.readHostRow(ctx, userID, workspaceID)
 	if err != nil {
 		return err
 	}
+	adoptDefault := force || (row != nil && row.Status == runtimeHostStatusRecycled && reviveRecycled)
+	driver, driverName := p.driverForRow(row, adoptDefault)
 	confirmedDead := false
 	if row != nil && !force {
 		switch row.Status {
 		case runtimeHostStatusActive:
-			running, err := p.Driver.ContainerRunning(ctx, row.HostRef.String)
+			running, err := driver.ContainerRunning(ctx, row.HostRef.String)
 			if err != nil {
 				// Unknown state (engine hiccup): never tear down on a guess.
 				return fmt.Errorf("inspect host container: %w", err)
@@ -886,6 +1008,7 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 		INSERT INTO runtime_host (user_id, workspace_id, driver, host_ref, status, bootstrap_secret_hash, bootstrap_expires_at)
 		VALUES ($1, $2, $3, $4, 'provisioning', $5, now() + ($6::int * interval '1 second'))
 		ON CONFLICT (user_id, workspace_id) DO UPDATE SET
+			driver = EXCLUDED.driver,
 			host_ref = EXCLUDED.host_ref,
 			status = 'provisioning',
 			bootstrap_secret_hash = EXCLUDED.bootstrap_secret_hash,
@@ -900,7 +1023,7 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 		   OR (runtime_host.status = 'provisioning'
 		       AND (runtime_host.bootstrap_expires_at IS NULL OR runtime_host.bootstrap_expires_at <= now()))
 		RETURNING id`,
-		userID, workspaceID, p.DriverName, name, hashRuntimeHostSecret(secret),
+		userID, workspaceID, driverName, name, hashRuntimeHostSecret(secret),
 		int(runtimeHostBootstrapTTL/time.Second), force, confirmedDead).Scan(&hostID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // another provisioner owns this host right now
@@ -941,7 +1064,7 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 		},
 	}
 	p.attachCacheMount(&spec)
-	if err := p.Driver.EnsureContainer(ctx, spec); err != nil {
+	if err := driver.EnsureContainer(ctx, spec); err != nil {
 		p.markHostFailed(ctx, hostID)
 		return fmt.Errorf("ensure host container: %w", err)
 	}
@@ -956,6 +1079,13 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 // collide. A bucket that cannot be created is skipped with a warning — the
 // host still provisions, it just provisions toolchains from scratch.
 func (p *RuntimeHostProvisioner) attachCacheMount(spec *RuntimeHostContainerSpec) {
+	if p.CachePVC != "" {
+		// k8s claim mode: the driver renders this mount as the shared PVC.
+		// There is no host-side bucket for the server to create or reap.
+		spec.Mounts = append(spec.Mounts, RuntimeHostMount{Target: runtimeHostCacheMountTarget})
+		spec.Env = append(spec.Env, "MULTICA_CACHE_DIR="+runtimeHostCacheMountTarget)
+		return
+	}
 	if p.CacheDir == "" {
 		return
 	}
@@ -1208,7 +1338,7 @@ func (p *RuntimeHostProvisioner) claimIdleHosts(ctx context.Context) {
 // idempotent (404 counts as success), which makes the retry safe.
 func (p *RuntimeHostProvisioner) teardownRecycledHosts(ctx context.Context) {
 	rows, err := p.DB.Query(ctx, `
-		SELECT id, user_id, workspace_id, host_ref, pat_id FROM runtime_host
+		SELECT id, user_id, workspace_id, host_ref, pat_id, driver FROM runtime_host
 		WHERE status = 'recycled' AND host_ref IS NOT NULL
 		ORDER BY updated_at ASC LIMIT $1`, runtimeHostReconcileBatch)
 	if err != nil {
@@ -1223,11 +1353,12 @@ func (p *RuntimeHostProvisioner) teardownRecycledHosts(ctx context.Context) {
 		WorkspaceID pgtype.UUID
 		HostRef     pgtype.Text
 		PatID       pgtype.UUID
+		Driver      pgtype.Text
 	}
 	var pending []teardownRow
 	for rows.Next() {
 		var r teardownRow
-		if err := rows.Scan(&r.ID, &r.UserID, &r.WorkspaceID, &r.HostRef, &r.PatID); err == nil {
+		if err := rows.Scan(&r.ID, &r.UserID, &r.WorkspaceID, &r.HostRef, &r.PatID, &r.Driver); err == nil {
 			pending = append(pending, r)
 		}
 	}
@@ -1256,7 +1387,8 @@ func (p *RuntimeHostProvisioner) teardownRecycledHosts(ctx context.Context) {
 			}
 			continue
 		}
-		if err := p.Driver.RemoveContainer(ctx, r.HostRef.String); err != nil {
+		driver, _ := p.driverForRow(&runtimeHostRow{Driver: r.Driver}, false)
+		if err := driver.RemoveContainer(ctx, r.HostRef.String); err != nil {
 			slog.Warn("runtime host teardown failed; will retry",
 				"host_id", uuidToString(r.ID), "host", r.HostRef.String, "error", err)
 			continue
@@ -1731,12 +1863,12 @@ func (h *Handler) GetMyRuntimeHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"enabled": true, "provisioned": false}
-	var status, hostRef, workspaceID string
+	var status, hostRef, workspaceID, driverName string
 	var updatedAt time.Time
 	err := h.DB.QueryRow(r.Context(), `
-		SELECT status, host_ref, workspace_id, updated_at FROM runtime_host
+		SELECT status, host_ref, workspace_id, updated_at, driver FROM runtime_host
 		WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1`,
-		parseUUID(userID)).Scan(&status, &hostRef, &workspaceID, &updatedAt)
+		parseUUID(userID)).Scan(&status, &hostRef, &workspaceID, &updatedAt, &driverName)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		// Not provisioned yet: leave resp as-is.
@@ -1749,9 +1881,11 @@ func (h *Handler) GetMyRuntimeHost(w http.ResponseWriter, r *http.Request) {
 		resp["host_ref"] = hostRef
 		resp["workspace_id"] = workspaceID
 		resp["updated_at"] = updatedAt.UTC().Format(time.RFC3339)
+		resp["driver"] = driverName
 		if status == runtimeHostStatusActive {
+			driver, _ := h.RuntimeHosts.driverForRow(&runtimeHostRow{Driver: pgtype.Text{String: driverName, Valid: driverName != ""}}, false)
 			inspectCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			running, err := h.RuntimeHosts.Driver.ContainerRunning(inspectCtx, hostRef)
+			running, err := driver.ContainerRunning(inspectCtx, hostRef)
 			cancel()
 			if err == nil {
 				resp["container_running"] = running

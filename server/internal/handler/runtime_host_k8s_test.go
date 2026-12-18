@@ -29,7 +29,7 @@ func newFakeK8sAPIServer() *fakeK8sAPIServer {
 
 func (s *fakeK8sAPIServer) handler(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	s.calls = append(s.calls, r.Method+" "+r.URL.Path)
+	s.calls = append(s.calls, r.Method+" "+r.URL.RequestURI())
 	s.mu.Unlock()
 
 	if s.authFail && r.Header.Get("Authorization") == "" {
@@ -54,7 +54,11 @@ func (s *fakeK8sAPIServer) handler(w http.ResponseWriter, r *http.Request) {
 		podName := meta["name"].(string)
 		s.mu.Lock()
 		s.pods[podName] = pod
-		s.phases[podName] = []string{"Pending", "Pending", "Running"}
+		// Keep a pre-scripted phase sequence (tests drive failure paths by
+		// seeding phases before the create); only default when unscripted.
+		if _, ok := s.phases[podName]; !ok {
+			s.phases[podName] = []string{"Pending", "Pending", "Running"}
+		}
 		s.mu.Unlock()
 		meta["namespace"] = "multica"
 		w.Header().Set("Content-Type", "application/json")
@@ -73,9 +77,13 @@ func (s *fakeK8sAPIServer) handler(w http.ResponseWriter, r *http.Request) {
 		phase := "Running"
 		if n := len(script); n > 0 {
 			phase = script[0]
-			s.mu.Lock()
-			s.phases[name] = script[1:]
-			s.mu.Unlock()
+			// The last scripted phase repeats forever: a stuck-Pending pod
+			// must stay Pending so the scheduling wait can time out.
+			if n > 1 {
+				s.mu.Lock()
+				s.phases[name] = script[1:]
+				s.mu.Unlock()
+			}
 		}
 		if _, ok := pod["status"]; !ok {
 			pod["status"] = map[string]any{}
@@ -253,5 +261,111 @@ func TestK8sDriverUnauthorized(t *testing.T) {
 	_, err := d.ContainerRunning(context.Background(), "multica-host-1111-2222")
 	if err == nil {
 		t.Fatal("unauthenticated request should surface as an error, not silent success")
+	}
+}
+
+func TestK8sDriverHostAliases(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+
+	spec := RuntimeHostContainerSpec{
+		Name:  "multica-host-1111-aaaa",
+		Image: "img:1",
+		ExtraHosts: []string{
+			"vendor.example:10.0.0.5", "mirror.example:10.0.0.5",
+			"bad-entry", "solo.example:10.0.0.9", ":10.0.0.9", "noip:",
+		},
+	}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+	api.mu.Lock()
+	pod := api.pods[spec.Name]
+	api.mu.Unlock()
+	aliases, ok := pod["spec"].(map[string]any)["hostAliases"].([]any)
+	if !ok || len(aliases) != 2 {
+		t.Fatalf("hostAliases should group valid entries by IP, got %v", pod["spec"].(map[string]any)["hostAliases"])
+	}
+	first := aliases[0].(map[string]any)
+	if first["ip"] != "10.0.0.5" || len(first["hostnames"].([]any)) != 2 {
+		t.Errorf("first alias = %v, want ip 10.0.0.5 with 2 hostnames", first)
+	}
+	second := aliases[1].(map[string]any)
+	if second["ip"] != "10.0.0.9" || len(second["hostnames"].([]any)) != 1 {
+		t.Errorf("second alias = %v, want ip 10.0.0.9 with 1 hostname", second)
+	}
+}
+
+func TestK8sDriverNodeSelector(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+	d.NodeSelector = k8sNodeSelector("kubernetes.io/hostname=k8s-master, bad-entry, zone=dev")
+
+	spec := RuntimeHostContainerSpec{Name: "multica-host-3333-cccc", Image: "img:1"}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+	api.mu.Lock()
+	pod := api.pods[spec.Name]
+	api.mu.Unlock()
+	sel, ok := pod["spec"].(map[string]any)["nodeSelector"].(map[string]any)
+	if !ok || sel["kubernetes.io/hostname"] != "k8s-master" || sel["zone"] != "dev" || len(sel) != 2 {
+		t.Fatalf("nodeSelector = %v, want hostname+zone only", pod["spec"].(map[string]any)["nodeSelector"])
+	}
+}
+
+func TestK8sNodeSelectorParsing(t *testing.T) {
+	if got := k8sNodeSelector(""); got != nil {
+		t.Errorf("empty raw should yield nil, got %v", got)
+	}
+	if got := k8sNodeSelector("bad-entry,=v,k="); got != nil {
+		t.Errorf("all-malformed raw should yield nil, got %v", got)
+	}
+	got := k8sNodeSelector(" a = b ,, c=d ")
+	if len(got) != 2 || got["a"] != "b" || got["c"] != "d" {
+		t.Errorf("parsed = %v", got)
+	}
+}
+
+func TestK8sDriverCachePVC(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+	d.CachePVC = "multica-runtime-cache"
+
+	spec := RuntimeHostContainerSpec{
+		Name:  "multica-host-2222-bbbb",
+		Image: "img:1",
+		Mounts: []RuntimeHostMount{
+			{Target: "/multica-cache"},
+			{Source: "/srv/other", Target: "/other"},
+		},
+	}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+	api.mu.Lock()
+	pod := api.pods[spec.Name]
+	api.mu.Unlock()
+	volumes := pod["spec"].(map[string]any)["volumes"].([]any)
+	if len(volumes) != 2 {
+		t.Fatalf("volumes = %v, want 2", volumes)
+	}
+	cache := volumes[0].(map[string]any)
+	pvc, ok := cache["persistentVolumeClaim"].(map[string]any)
+	if !ok || pvc["claimName"] != "multica-runtime-cache" {
+		t.Errorf("cache mount should use the PVC, got %v", cache)
+	}
+	if _, hasEmpty := cache["emptyDir"]; hasEmpty {
+		t.Errorf("cache mount must not be emptyDir when CachePVC is set: %v", cache)
+	}
+	other := volumes[1].(map[string]any)
+	if _, ok := other["emptyDir"]; !ok {
+		t.Errorf("non-cache mount should stay emptyDir, got %v", other)
 	}
 }

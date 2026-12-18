@@ -1078,3 +1078,148 @@ func TestReclaimStaleCachesDisabled(t *testing.T) {
 		t.Fatalf("empty CacheDir must be inert: %v", err)
 	}
 }
+
+// grayProvisioner builds a provisioner whose default driver is k8s (fakeK8s)
+// with docker (fakeDocker) as the fallback for pre-existing rows.
+func grayProvisioner(fakeK8s, fakeDocker *fakeHostDriver) *RuntimeHostProvisioner {
+	return &RuntimeHostProvisioner{
+		DB:                 testPool,
+		Queries:            testHandler.Queries,
+		Driver:             fakeK8s,
+		DriverName:         "k8s",
+		FallbackDriver:     fakeDocker,
+		FallbackDriverName: "docker",
+		Image:              "rh-test-image",
+		ServerURL:          "http://multica-server:8080",
+	}
+}
+
+func seedGrayHostRow(t *testing.T, userID, wsID, driver, hostRef, status string) {
+	t.Helper()
+	if _, err := testPool.Exec(context.Background(), `
+		INSERT INTO runtime_host (user_id, workspace_id, driver, host_ref, status)
+		VALUES ($1, $2, $3, $4, $5)`,
+		parseUUID(userID), parseUUID(wsID), driver, hostRef, status); err != nil {
+		t.Fatalf("seed gray host row: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM runtime_host WHERE user_id = $1`, parseUUID(userID))
+	})
+}
+
+func hostRowDriver(t *testing.T, userID, wsID string) string {
+	t.Helper()
+	var driver string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT driver FROM runtime_host WHERE user_id = $1 AND workspace_id = $2`,
+		parseUUID(userID), parseUUID(wsID)).Scan(&driver); err != nil {
+		t.Fatalf("read host driver: %v", err)
+	}
+	return driver
+}
+
+// Switching the default driver must not tear down or migrate live hosts of
+// the other engine: automatic paths keep the row's recorded driver, and only
+// a user-initiated force rebuild adopts the new default.
+func TestRuntimeHostGrayKeepsExistingDriver(t *testing.T) {
+	requireRuntimeHostSchema(t)
+	userID := dbfx.User(t, "RH Gray User", "rh-gray@example.com")
+	wsID := dbfx.Workspace(t, "RH Gray WS", "rh-"+userID[:8])
+	dbfx.Member(t, wsID, userID, "owner")
+	name := "multica-host-" + userID[:8] + "-" + wsID[:8]
+	seedGrayHostRow(t, userID, wsID, "docker", name, "active")
+
+	fakeK8s, fakeDocker := &fakeHostDriver{}, &fakeHostDriver{}
+	fakeDocker.running = map[string]bool{name: true}
+	p := grayProvisioner(fakeK8s, fakeDocker)
+	ctx := context.Background()
+	uid, wid := parseUUID(userID), parseUUID(wsID)
+
+	// Healthy docker host: inspected via the fallback, never re-provisioned.
+	if err := p.EnsureHostsForUser(ctx, uid); err != nil {
+		t.Fatalf("healthy ensure: %v", err)
+	}
+	if len(fakeK8s.ensureCalls) != 0 || len(fakeDocker.ensureCalls) != 0 {
+		t.Fatalf("healthy host must not be re-provisioned: k8s=%d docker=%d", len(fakeK8s.ensureCalls), len(fakeDocker.ensureCalls))
+	}
+
+	// Confirmed dead: recovered on the SAME engine, row stays docker.
+	fakeDocker.running[name] = false
+	if err := p.EnsureHostsForUser(ctx, uid); err != nil {
+		t.Fatalf("recovery ensure: %v", err)
+	}
+	if len(fakeDocker.ensureCalls) != 1 || len(fakeK8s.ensureCalls) != 0 {
+		t.Fatalf("recovery must stay on docker: k8s=%d docker=%d", len(fakeK8s.ensureCalls), len(fakeDocker.ensureCalls))
+	}
+	if d := hostRowDriver(t, userID, wsID); d != "docker" {
+		t.Fatalf("driver after automatic recovery = %s, want docker", d)
+	}
+
+	// Force rebuild is user intent: adopts the configured default (k8s).
+	if err := p.ensureHost(ctx, uid, wid, true, true); err != nil {
+		t.Fatalf("force rebuild: %v", err)
+	}
+	if len(fakeK8s.ensureCalls) != 1 {
+		t.Fatalf("force rebuild must use the default driver: k8s=%d", len(fakeK8s.ensureCalls))
+	}
+	if d := hostRowDriver(t, userID, wsID); d != "k8s" {
+		t.Fatalf("driver after force rebuild = %s, want k8s", d)
+	}
+}
+
+// A brand-new host provisions on the configured default driver.
+func TestRuntimeHostGrayNewHostUsesDefault(t *testing.T) {
+	requireRuntimeHostSchema(t)
+	userID := dbfx.User(t, "RH Gray New User", "rh-gray-new@example.com")
+	wsID := dbfx.Workspace(t, "RH Gray New WS", "rh-"+userID[:8])
+	dbfx.Member(t, wsID, userID, "owner")
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM runtime_host WHERE user_id = $1`, parseUUID(userID))
+	})
+
+	fakeK8s, fakeDocker := &fakeHostDriver{}, &fakeHostDriver{}
+	p := grayProvisioner(fakeK8s, fakeDocker)
+	if err := p.EnsureHostsForUser(context.Background(), parseUUID(userID)); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if len(fakeK8s.ensureCalls) != 1 || len(fakeDocker.ensureCalls) != 0 {
+		t.Fatalf("new host must use the default driver: k8s=%d docker=%d", len(fakeK8s.ensureCalls), len(fakeDocker.ensureCalls))
+	}
+	if d := hostRowDriver(t, userID, wsID); d != "k8s" {
+		t.Fatalf("driver = %s, want k8s", d)
+	}
+}
+
+// An idle-recycled host stays down for the background reconciler, but a user
+// login revival rebuilds it on the configured default driver.
+func TestRuntimeHostGrayRecycledRevivalAdoptsDefault(t *testing.T) {
+	requireRuntimeHostSchema(t)
+	userID := dbfx.User(t, "RH Gray Revive User", "rh-gray-revive@example.com")
+	wsID := dbfx.Workspace(t, "RH Gray Revive WS", "rh-"+userID[:8])
+	dbfx.Member(t, wsID, userID, "owner")
+	seedGrayHostRow(t, userID, wsID, "docker", "", "recycled")
+
+	fakeK8s, fakeDocker := &fakeHostDriver{}, &fakeHostDriver{}
+	p := grayProvisioner(fakeK8s, fakeDocker)
+	ctx := context.Background()
+	uid, wid := parseUUID(userID), parseUUID(wsID)
+
+	// Reconciler path: must not undo its own reclamation.
+	if err := p.ensureHost(ctx, uid, wid, false, false); err != nil {
+		t.Fatalf("reconciler ensure: %v", err)
+	}
+	if len(fakeK8s.ensureCalls) != 0 || len(fakeDocker.ensureCalls) != 0 {
+		t.Fatal("reconciler must not revive a recycled host")
+	}
+
+	// User intent (login): revival adopts the default driver.
+	if err := p.EnsureHostsForUser(ctx, uid); err != nil {
+		t.Fatalf("revival ensure: %v", err)
+	}
+	if len(fakeK8s.ensureCalls) != 1 || len(fakeDocker.ensureCalls) != 0 {
+		t.Fatalf("revival must use the default driver: k8s=%d docker=%d", len(fakeK8s.ensureCalls), len(fakeDocker.ensureCalls))
+	}
+	if d := hostRowDriver(t, userID, wsID); d != "k8s" {
+		t.Fatalf("driver after revival = %s, want k8s", d)
+	}
+}
