@@ -79,6 +79,10 @@ const (
 	// bucket survives. Buckets are keyed by image, so a bucket only ages out
 	// once no live container is refreshing its use stamp.
 	runtimeHostDefaultCacheTTL = 168 * time.Hour
+	// runtimeHostK8sWaitTimeout bounds how long EnsureContainer waits for a
+	// created pod to reach Running before reporting failure (the docker
+	// driver's start is synchronous; pod scheduling is not).
+	runtimeHostK8sWaitTimeout = 60 * time.Second
 	// runtimeHostCacheMountTarget is where the shared cache bucket appears
 	// inside the host container. The image's entrypoint reads MULTICA_CACHE_DIR.
 	runtimeHostCacheMountTarget = "/multica-cache"
@@ -293,6 +297,295 @@ func (d *DockerDriver) RemoveContainer(ctx context.Context, name string) error {
 	return d.removeByName(ctx, name)
 }
 
+// K8sDriver drives the Kubernetes API server to create/delete runtime-host
+// Pods — the CCSE counterpart of DockerDriver. Like DockerDriver it uses
+// only the standard library: the in-cluster service account token
+// authenticates against the API server, and an explicit host+token pair
+// (MULTICA_RUNTIME_HOST_K8S_HOST / _TOKEN) serves out-of-cluster deployments
+// and tests.
+//
+// The backend ServiceAccount needs pods create/get/list/delete in the target
+// namespace; deployments using this driver must grant it (the docker socket
+// mount is no longer involved). Docker-only spec fields have no k8s
+// counterpart: Network (pods use cluster networking) is ignored, and Mounts
+// bind host paths that do not exist in a pod — each mount becomes an
+// ephemeral emptyDir volume, so MULTICA_CACHE_DIR still resolves inside the
+// pod but does not share buckets across hosts. Persistent cache in k8s
+// deployments is a deployment-layer concern (PVC), not a driver concern.
+type K8sDriver struct {
+	client    *http.Client
+	host      string // API server base URL, e.g. https://10.96.0.1:443
+	token     string // bearer token; empty means unauthenticated
+	namespace string
+	// waitTimeout bounds the pod-scheduling wait inside EnsureContainer.
+	// Zero selects runtimeHostK8sWaitTimeout; tests shorten it.
+	waitTimeout time.Duration
+}
+
+// NewK8sDriver builds a driver for the API server at host. An empty host falls
+// back to the in-cluster configuration (service account token); an empty
+// namespace defaults to "default".
+func NewK8sDriver(host, token, namespace string) *K8sDriver {
+	d := &K8sDriver{
+		client:    &http.Client{Timeout: 30 * time.Second},
+		namespace: namespace,
+		waitTimeout: runtimeHostK8sWaitTimeout,
+	}
+	if host != "" {
+		d.host = host
+		d.token = token
+		return d
+	}
+	host, token = k8sInClusterToken()
+	d.host, d.token = host, token
+	if d.namespace == "" {
+		d.namespace = "default"
+	}
+	return d
+}
+
+// k8sInClusterToken resolves the in-cluster service account credentials.
+func k8sInClusterToken() (host, token string) {
+	h, p := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
+	if h == "" || p == "" {
+		return "", ""
+	}
+	base := "https://" + net.JoinHostPort(h, p)
+	if b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token"); err == nil {
+		return base, string(b)
+	}
+	return base, ""
+}
+
+func (d *K8sDriver) podPath(name string) string {
+	return "/api/v1/namespaces/" + url.PathEscape(d.namespace) + "/pods/" + url.PathEscape(name)
+}
+
+func (d *K8sDriver) do(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	var rdr io.Reader
+	if body != nil {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, d.host+path, rdr)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if d.token != "" {
+		req.Header.Set("Authorization", "Bearer "+d.token)
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, data, nil
+}
+
+// k8sErrorMessage extracts the API server's human-readable error, truncated.
+func k8sErrorMessage(body []byte) string {
+	var e struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Message != "" {
+		if len(e.Message) > 200 {
+			return e.Message[:200]
+		}
+		return e.Message
+	}
+	return ""
+}
+
+type k8sEnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type k8sVolumeMount struct {
+	Name      string `json:"name"`
+	MountPath string `json:"mountPath"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+type k8sVolume struct {
+	Name     string `json:"name"`
+	EmptyDir *struct{} `json:"emptyDir,omitempty"`
+}
+
+type k8sContainer struct {
+	Name         string            `json:"name"`
+	Image        string            `json:"image"`
+	Env          []k8sEnvVar       `json:"env,omitempty"`
+	VolumeMounts []k8sVolumeMount  `json:"volumeMounts,omitempty"`
+}
+
+type k8sPodCreate struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels,omitempty"`
+	} `json:"metadata"`
+	Spec struct {
+		RestartPolicy string         `json:"restartPolicy"`
+		Containers    []k8sContainer `json:"containers"`
+		Volumes       []k8sVolume    `json:"volumes,omitempty"`
+	} `json:"spec"`
+}
+
+// k8sVolumeName derives a DNS-safe volume name from a mount target.
+func k8sVolumeName(mountPath string) string {
+	s := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.Trim(mountPath, "/-"))
+	if s == "" {
+		s = "root"
+	}
+	return "mount-" + s
+}
+
+func (d *K8sDriver) removePod(ctx context.Context, name string) error {
+	status, body, err := d.do(ctx, http.MethodDelete, d.podPath(name)+"?propagation=Background", nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || status == http.StatusNoContent || status == http.StatusOK {
+		return nil
+	}
+	return fmt.Errorf("k8s delete pod %s: %d %s", name, status, k8sErrorMessage(body))
+}
+
+func (d *K8sDriver) EnsureContainer(ctx context.Context, spec RuntimeHostContainerSpec) error {
+	// Recreate from scratch: a stale pod may hold a consumed bootstrap
+	// secret or a revoked PAT; recovery always means fresh credentials.
+	if err := d.removePod(ctx, spec.Name); err != nil {
+		return err
+	}
+	pod := k8sPodCreate{APIVersion: "v1", Kind: "Pod"}
+	pod.Metadata.Name = spec.Name
+	pod.Metadata.Labels = spec.Labels
+	if pod.Metadata.Labels == nil {
+		pod.Metadata.Labels = map[string]string{}
+	}
+	pod.Spec.RestartPolicy = "Never"
+	c := k8sContainer{Name: "runtime-host", Image: spec.Image}
+	for _, e := range spec.Env {
+		name, value, _ := strings.Cut(e, "=")
+		c.Env = append(c.Env, k8sEnvVar{Name: name, Value: value})
+	}
+	seenVolumes := map[string]bool{}
+	for _, m := range spec.Mounts {
+		vname := k8sVolumeName(m.Target)
+		if seenVolumes[vname] {
+			continue
+		}
+		seenVolumes[vname] = true
+		pod.Spec.Volumes = append(pod.Spec.Volumes, k8sVolume{Name: vname, EmptyDir: &struct{}{}})
+		c.VolumeMounts = append(c.VolumeMounts, k8sVolumeMount{Name: vname, MountPath: m.Target, ReadOnly: m.ReadOnly})
+	}
+	pod.Spec.Containers = []k8sContainer{c}
+	body, err := json.Marshal(pod)
+	if err != nil {
+		return err
+	}
+	createPath := "/api/v1/namespaces/" + url.PathEscape(d.namespace) + "/pods"
+	status, respBody, err := d.do(ctx, http.MethodPost, createPath, body)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusConflict {
+		// Name raced with another provisioner; remove and retry once.
+		if err := d.removePod(ctx, spec.Name); err != nil {
+			return err
+		}
+		status, respBody, err = d.do(ctx, http.MethodPost, createPath, body)
+		if err != nil {
+			return err
+		}
+	}
+	if status != http.StatusCreated && status != http.StatusOK {
+		return fmt.Errorf("k8s create pod %s: %d %s", spec.Name, status, k8sErrorMessage(respBody))
+	}
+	return d.waitPodRunning(ctx, spec.Name)
+}
+
+// waitPodRunning polls the pod phase until Running, a terminal phase, or the
+// wait timeout. A pod that never schedules fails the provisioning attempt;
+// markHostFailed's backoff retries it on a later tick.
+func (d *K8sDriver) waitPodRunning(ctx context.Context, name string) error {
+	timeout := d.waitTimeout
+	if timeout <= 0 {
+		timeout = runtimeHostK8sWaitTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		status, body, err := d.do(ctx, http.MethodGet, d.podPath(name), nil)
+		if err != nil {
+			return err
+		}
+		if status == http.StatusNotFound {
+			return fmt.Errorf("k8s pod %s vanished while scheduling", name)
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("k8s get pod %s: %d %s", name, status, k8sErrorMessage(body))
+		}
+		var pod struct {
+			Status struct {
+				Phase string `json:"phase"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(body, &pod); err != nil {
+			return err
+		}
+		switch pod.Status.Phase {
+		case "Running":
+			return nil
+		case "Failed", "Succeeded":
+			return fmt.Errorf("k8s pod %s reached terminal phase %s", name, pod.Status.Phase)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("k8s pod %s not Running after %s", name, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (d *K8sDriver) ContainerRunning(ctx context.Context, name string) (bool, error) {
+	status, body, err := d.do(ctx, http.MethodGet, d.podPath(name), nil)
+	if err != nil {
+		return false, err
+	}
+	if status == http.StatusNotFound {
+		return false, nil
+	}
+	if status != http.StatusOK {
+		return false, fmt.Errorf("k8s get pod %s: %d %s", name, status, k8sErrorMessage(body))
+	}
+	var pod struct {
+		Status struct {
+			Phase string `json:"phase"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(body, &pod); err != nil {
+		return false, err
+	}
+	// Present but not Running (Pending/Failed/Succeeded) reports false with
+	// nil error, mirroring DockerDriver: only an engine error is "unknown".
+	return pod.Status.Phase == "Running", nil
+}
+
+func (d *K8sDriver) RemoveContainer(ctx context.Context, name string) error {
+	return d.removePod(ctx, name)
+}
+
 // RuntimeHostProvisioner owns the docker-side lifecycle. nil on the Handler
 // means the feature is off and every call site stays inert.
 type RuntimeHostProvisioner struct {
@@ -300,6 +593,7 @@ type RuntimeHostProvisioner struct {
 	Queries           *db.Queries
 	PATCache          *auth.PATCache
 	Driver            RuntimeHostDriver
+	DriverName        string // 'docker' | 'k8s' — persisted in runtime_host.driver
 	Image             string
 	Network           string
 	ServerURL         string // host → server base URL (container network)
@@ -331,7 +625,17 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 	if driver == "" {
 		return nil
 	}
-	if driver != "docker" {
+	var driverImpl RuntimeHostDriver
+	switch driver {
+	case "docker":
+		driverImpl = NewDockerDriver(os.Getenv("MULTICA_RUNTIME_HOST_SOCKET"))
+	case "k8s":
+		driverImpl = NewK8sDriver(
+			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_HOST")),
+			os.Getenv("MULTICA_RUNTIME_HOST_K8S_TOKEN"),
+			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NAMESPACE")),
+		)
+	default:
 		slog.Warn("runtime host provisioning disabled: unknown driver", "driver", driver)
 		return nil
 	}
@@ -375,7 +679,8 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 		DB:                h.DB,
 		Queries:           h.Queries,
 		PATCache:          h.PATCache,
-		Driver:            NewDockerDriver(os.Getenv("MULTICA_RUNTIME_HOST_SOCKET")),
+		Driver:            driverImpl,
+		DriverName:        driver,
 		Image:             image,
 		Network:           network,
 		ServerURL:         serverURL,
@@ -579,7 +884,7 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 	var hostID pgtype.UUID
 	err = p.DB.QueryRow(ctx, `
 		INSERT INTO runtime_host (user_id, workspace_id, driver, host_ref, status, bootstrap_secret_hash, bootstrap_expires_at)
-		VALUES ($1, $2, 'docker', $3, 'provisioning', $4, now() + ($5::int * interval '1 second'))
+		VALUES ($1, $2, $3, $4, 'provisioning', $5, now() + ($6::int * interval '1 second'))
 		ON CONFLICT (user_id, workspace_id) DO UPDATE SET
 			host_ref = EXCLUDED.host_ref,
 			status = 'provisioning',
@@ -588,14 +893,14 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 			pat_id = NULL,
 			next_attempt_at = NULL,
 			updated_at = now()
-		WHERE $6::boolean
-		   OR $7::boolean
+		WHERE $7::boolean
+		   OR $8::boolean
 		   OR (runtime_host.status <> 'provisioning'
 		       AND (runtime_host.status <> 'active' OR runtime_host.updated_at <= now() - interval '30 seconds'))
 		   OR (runtime_host.status = 'provisioning'
 		       AND (runtime_host.bootstrap_expires_at IS NULL OR runtime_host.bootstrap_expires_at <= now()))
 		RETURNING id`,
-		userID, workspaceID, name, hashRuntimeHostSecret(secret),
+		userID, workspaceID, p.DriverName, name, hashRuntimeHostSecret(secret),
 		int(runtimeHostBootstrapTTL/time.Second), force, confirmedDead).Scan(&hostID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // another provisioner owns this host right now

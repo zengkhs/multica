@@ -1,0 +1,257 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeK8sAPIServer emulates the subset of the Kubernetes API server the
+// K8sDriver touches: POST/GET/DELETE on namespaced pods. It records every
+// request and serves a scripted phase sequence so tests can drive the
+// scheduling wait without a real cluster.
+type fakeK8sAPIServer struct {
+	mu       sync.Mutex
+	pods     map[string]map[string]any
+	phases   map[string][]string // name -> phase script, served in order
+	calls    []string            // "METHOD path" audit trail
+	authFail bool
+}
+
+func newFakeK8sAPIServer() *fakeK8sAPIServer {
+	return &fakeK8sAPIServer{pods: map[string]map[string]any{}, phases: map[string][]string{}}
+}
+
+func (s *fakeK8sAPIServer) handler(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.calls = append(s.calls, r.Method+" "+r.URL.Path)
+	s.mu.Unlock()
+
+	if s.authFail && r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+
+	switch r.Method {
+	case http.MethodPost:
+		if !strings.HasSuffix(r.URL.Path, "/pods") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var pod map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&pod); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		meta := pod["metadata"].(map[string]any)
+		podName := meta["name"].(string)
+		s.mu.Lock()
+		s.pods[podName] = pod
+		s.phases[podName] = []string{"Pending", "Pending", "Running"}
+		s.mu.Unlock()
+		meta["namespace"] = "multica"
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(pod)
+
+	case http.MethodGet:
+		s.mu.Lock()
+		pod, ok := s.pods[name]
+		script := s.phases[name]
+		s.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		phase := "Running"
+		if n := len(script); n > 0 {
+			phase = script[0]
+			s.mu.Lock()
+			s.phases[name] = script[1:]
+			s.mu.Unlock()
+		}
+		if _, ok := pod["status"]; !ok {
+			pod["status"] = map[string]any{}
+		}
+		pod["status"].(map[string]any)["phase"] = phase
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(pod)
+
+	case http.MethodDelete:
+		s.mu.Lock()
+		_, ok := s.pods[name]
+		delete(s.pods, name)
+		s.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func testK8sDriver(t *testing.T, srv *httptest.Server) *K8sDriver {
+	t.Helper()
+	d := NewK8sDriver(srv.URL, "test-token", "multica")
+	d.waitTimeout = 3 * time.Second
+	return d
+}
+
+func TestK8sDriverEnsureContainer(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+
+	spec := RuntimeHostContainerSpec{
+		Name:    "multica-host-deadbeef-cafebabe",
+		Image:   "192.168.28.173:9949/multica/runtime-host:m1-l3",
+		Network: "multica-runtime-net",
+		Labels:  map[string]string{"multica.runtime-host": "true", "multica.user-id": "deadbeef"},
+		Env:     []string{"MULTICA_BOOTSTRAP_SECRET=abc", "MULTICA_SERVER_URL=http://backend:30808"},
+		Mounts:  []RuntimeHostMount{{Source: "/var/lib/multica/runtime-cache/bucket", Target: "/multica-cache"}},
+	}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+
+	api.mu.Lock()
+	pod, ok := api.pods[spec.Name]
+	calls := append([]string(nil), api.calls...)
+	api.mu.Unlock()
+	if !ok {
+		t.Fatalf("pod not recorded; calls=%v", calls)
+	}
+	if calls[0] != "DELETE /api/v1/namespaces/multica/pods/multica-host-deadbeef-cafebabe?propagation=Background" {
+		t.Errorf("first call should be a delete of the stale pod, got %q", calls[0])
+	}
+	meta := pod["metadata"].(map[string]any)
+	if meta["name"] != spec.Name {
+		t.Errorf("metadata.name = %v", meta["name"])
+	}
+	if meta["namespace"] != "multica" {
+		t.Errorf("metadata.namespace = %v", meta["namespace"])
+	}
+	mlabels := meta["labels"].(map[string]any)
+	if mlabels["multica.user-id"] != "deadbeef" {
+		t.Errorf("labels lost: %v", mlabels)
+	}
+	container := pod["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	if container["image"] != spec.Image {
+		t.Errorf("image = %v", container["image"])
+	}
+	if container["name"] != "runtime-host" {
+		t.Errorf("container name = %v", container["name"])
+	}
+	env := container["env"].([]any)
+	if len(env) != 2 {
+		t.Fatalf("env len = %d", len(env))
+	}
+	if env[0].(map[string]any)["name"] != "MULTICA_BOOTSTRAP_SECRET" || env[0].(map[string]any)["value"] != "abc" {
+		t.Errorf("env[0] = %v", env[0])
+	}
+	volumes := pod["spec"].(map[string]any)["volumes"].([]any)
+	if len(volumes) != 1 {
+		t.Fatalf("volumes = %v", volumes)
+	}
+	if volumes[0].(map[string]any)["name"] != "mount-multica-cache" {
+		t.Errorf("volume name = %v", volumes[0])
+	}
+	mounts := container["volumeMounts"].([]any)
+	if mounts[0].(map[string]any)["mountPath"] != "/multica-cache" {
+		t.Errorf("mountPath = %v", mounts[0])
+	}
+	if pod["spec"].(map[string]any)["restartPolicy"] != "Never" {
+		t.Errorf("restartPolicy = %v", pod["spec"].(map[string]any)["restartPolicy"])
+	}
+
+	running, err := d.ContainerRunning(context.Background(), spec.Name)
+	if err != nil || !running {
+		t.Errorf("ContainerRunning after ensure: running=%v err=%v", running, err)
+	}
+	if err := d.RemoveContainer(context.Background(), spec.Name); err != nil {
+		t.Fatalf("RemoveContainer: %v", err)
+	}
+	if err := d.RemoveContainer(context.Background(), spec.Name); err != nil {
+		t.Errorf("RemoveContainer not idempotent: %v", err)
+	}
+}
+
+func TestK8sDriverContainerRunningPhases(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+
+	spec := RuntimeHostContainerSpec{Name: "multica-host-aaaa-bbbb", Image: "img:1"}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+
+	running, err := d.ContainerRunning(context.Background(), spec.Name)
+	if err != nil || !running {
+		t.Errorf("Running phase should report running=true: %v %v", running, err)
+	}
+
+	// Absent pod: false with nil error.
+	api.mu.Lock()
+	delete(api.pods, spec.Name)
+	api.mu.Unlock()
+	running, err = d.ContainerRunning(context.Background(), spec.Name)
+	if err != nil || running {
+		t.Errorf("absent pod should report running=false err=nil: %v %v", running, err)
+	}
+}
+
+func TestK8sDriverEnsureContainerTerminalPhase(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+
+	spec := RuntimeHostContainerSpec{Name: "multica-host-cccc-dddd", Image: "img:1"}
+	api.mu.Lock()
+	api.phases[spec.Name] = []string{"Pending", "Failed"}
+	api.mu.Unlock()
+
+	if err := d.EnsureContainer(context.Background(), spec); err == nil {
+		t.Fatal("EnsureContainer should fail when the pod reaches a terminal phase")
+	}
+}
+
+func TestK8sDriverEnsureContainerScheduleTimeout(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := NewK8sDriver(srv.URL, "test-token", "multica")
+	d.waitTimeout = 1500 * time.Millisecond
+
+	api.mu.Lock()
+	api.phases["multica-host-eeee-ffff"] = []string{"Pending"}
+	api.mu.Unlock()
+
+	spec := RuntimeHostContainerSpec{Name: "multica-host-eeee-ffff", Image: "img:1"}
+	if err := d.EnsureContainer(context.Background(), spec); err == nil {
+		t.Fatal("EnsureContainer should fail when the pod never leaves Pending")
+	}
+}
+
+func TestK8sDriverUnauthorized(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	api.authFail = true
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := NewK8sDriver(srv.URL, "", "multica") // no token → unauthenticated request
+
+	_, err := d.ContainerRunning(context.Background(), "multica-host-1111-2222")
+	if err == nil {
+		t.Fatal("unauthenticated request should surface as an error, not silent success")
+	}
+}
