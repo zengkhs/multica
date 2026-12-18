@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -336,13 +338,13 @@ type K8sDriver struct {
 // namespace defaults to "default".
 func NewK8sDriver(host, token, namespace string) *K8sDriver {
 	d := &K8sDriver{
-		client:    &http.Client{Timeout: 30 * time.Second},
-		namespace: namespace,
+		namespace:   namespace,
 		waitTimeout: runtimeHostK8sWaitTimeout,
 	}
 	if host != "" {
 		d.host = host
 		d.token = token
+		d.client = &http.Client{Timeout: 30 * time.Second}
 		return d
 	}
 	host, token = k8sInClusterToken()
@@ -350,7 +352,32 @@ func NewK8sDriver(host, token, namespace string) *K8sDriver {
 	if d.namespace == "" {
 		d.namespace = "default"
 	}
+	// In-cluster: verify the API server against the cluster CA injected into
+	// every pod. The system roots do not trust the internal CA, so skipping
+	// verification is not an option — a misconfigured trust chain here would
+	// silently accept any certificate on this channel.
+	if pool, err := k8sInClusterCAPool(); err == nil {
+		d.client = &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{RootCAs: pool},
+			},
+		}
+	}
 	return d
+}
+
+// k8sInClusterCAPool loads the cluster CA certificate injected into every pod.
+func k8sInClusterCAPool() (*x509.CertPool, error) {
+	b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, fmt.Errorf("service account CA is not a PEM certificate")
+	}
+	return pool, nil
 }
 
 // k8sInClusterToken resolves the in-cluster service account credentials.
