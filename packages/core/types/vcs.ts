@@ -16,6 +16,9 @@ export interface VCSConnection {
   instance_url: string;
   /** Login (user or org) the stored access token authenticates as. */
   account_login: string;
+  /** Display name of the workspace member who connected this instance. Omitted
+   * when unknown or when they no longer belong to the workspace. */
+  connected_by?: string;
   /** Absolute webhook endpoint to register on the provider. Empty when the server
    * has no public URL configured; the UI then prefixes `webhook_path`. */
   webhook_url: string;
@@ -53,4 +56,45 @@ export interface ConnectVCSResponse extends VCSConnection {
    * for Forgejo/Gitea, X-Gitlab-Token value for GitLab). Not retrievable
    * afterwards (stored encrypted); reconnecting rotates it. */
   webhook_secret: string;
+}
+
+/** A 研发云 project visible to the deployment's capability-open account. */
+export interface RdcloudProject {
+  id: string;
+  name: string;
+  display_name: string;
+  company_name?: string;
+}
+
+export interface ListRdcloudProjectsResponse {
+  projects: RdcloudProject[];
+  total: number;
+  page: number;
+}
+
+/** A 研发云 repository that can be added to the workspace repo list. */
+export interface RdcloudRepository {
+  id: number;
+  full_name: string;
+  name: string;
+  display_name: string;
+  description?: string;
+  project_id: number;
+  project_name?: string;
+  /** HTTPS clone URL derived from the repository's code-host base. */
+  clone_url: string;
+}
+
+export interface ListRdcloudRepositoriesResponse {
+  repositories: RdcloudRepository[];
+  total: number;
+  page: number;
+  page_count: number;
+}
+
+export interface ListRdcloudRepositoriesParams {
+  project_id: string;
+  search?: string;
+  page?: number;
+  page_size?: number;
 }

@@ -297,6 +297,11 @@ export type {
   ListVCSConnectionsResponse,
   ConnectVCSRequest,
   ConnectVCSResponse,
+  RdcloudProject,
+  ListRdcloudProjectsResponse,
+  RdcloudRepository,
+  ListRdcloudRepositoriesResponse,
+  ListRdcloudRepositoriesParams,
 } from "./vcs";
 export type {
   LarkInstallation,

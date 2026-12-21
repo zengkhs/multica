@@ -10,9 +10,10 @@ const listing = vi.hoisted(() => ({
   current: {
     connections: [] as {
       id: string;
-      provider: "forgejo" | "gitea" | "gitlab";
+      provider: "forgejo" | "gitea" | "gitlab" | "rdcloud";
       instance_url: string;
       account_login: string;
+      connected_by?: string;
     }[],
     configured: true,
     can_manage: true,
@@ -70,6 +71,8 @@ describe("VCSConnectionRows", () => {
         provider: "forgejo",
         instance_url: "https://git.acme.dev",
         access_token: "tok",
+        git_username: "",
+        git_token: "",
       }),
     );
     const webhook = await screen.findByRole("dialog", { name: /Finish setup/ });
@@ -93,6 +96,64 @@ describe("VCSConnectionRows", () => {
     expect(screen.getByRole("menuitem", { name: "Disconnect" })).toBeInTheDocument();
     // Another instance can still be added.
     expect(screen.getByRole("button", { name: "Connect another" })).toBeInTheDocument();
+  });
+
+  it("offers repository browsing for 研发云 connections only", async () => {
+    listing.current.connections = [
+      { ...CONNECTION, id: "vcs-rd", provider: "rdcloud", instance_url: "https://www.srdcloud.cn" },
+      CONNECTION,
+    ];
+    const user = userEvent.setup();
+    renderWithI18n(<VCSConnectionRows />);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for https://www.srdcloud.cn" }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Browse repositories" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for https://git.acme.dev" }),
+    );
+    expect(screen.queryByRole("menuitem", { name: "Browse repositories" })).toBeNull();
+  });
+
+  it("attributes each connection to the member who connected it", () => {
+    listing.current.connections = [{ ...CONNECTION, connected_by: "Ada" }];
+    renderWithI18n(<VCSConnectionRows />);
+
+    expect(screen.getByText(/Connected by Ada/)).toBeInTheDocument();
+  });
+
+  it("asks 研发云 for the URL alone, since its message center needs no secret", async () => {
+    listing.current.connections = [
+      { ...CONNECTION, id: "vcs-rd", provider: "rdcloud", instance_url: "https://www.srdcloud.cn" },
+    ];
+    mockRotate.mockResolvedValue({
+      id: "vcs-rd",
+      provider: "rdcloud",
+      instance_url: "https://www.srdcloud.cn",
+      account_login: "bot",
+      webhook_url: "https://api.example/webhooks/vcs/vcs-rd",
+      webhook_path: "/webhooks/vcs/vcs-rd",
+      webhook_secret: "s3cret",
+    });
+    const user = userEvent.setup();
+    renderWithI18n(<VCSConnectionRows />);
+
+    await user.click(
+      screen.getByRole("button", { name: "Actions for https://www.srdcloud.cn" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Regenerate webhook" }));
+    const confirm = await screen.findByRole("alertdialog");
+    await user.click(within(confirm).getByRole("button", { name: "Regenerate" }));
+
+    const webhook = await screen.findByRole("dialog", { name: /Finish setup/ });
+    expect(within(webhook).getByDisplayValue("https://api.example/webhooks/vcs/vcs-rd")).toBeInTheDocument();
+    expect(within(webhook).queryByDisplayValue("s3cret")).toBeNull();
+    expect(within(webhook).getByText(/CloudEvents/)).toBeInTheDocument();
   });
 
   it("explains the missing server key instead of offering a dead connect", () => {

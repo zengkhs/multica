@@ -2408,6 +2408,7 @@ type VcsPullRequest struct {
 	ChangedFiles    int32              `json:"changed_files"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	MergeableState  string             `json:"mergeable_state"`
 }
 
 type VerificationCode struct {

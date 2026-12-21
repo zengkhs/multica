@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -32,9 +33,13 @@ type VCSConnectionResponse struct {
 	Provider     string `json:"provider"`
 	InstanceURL  string `json:"instance_url"`
 	AccountLogin string `json:"account_login"`
-	WebhookURL   string `json:"webhook_url"`
-	WebhookPath  string `json:"webhook_path"`
-	CreatedAt    string `json:"created_at"`
+	// ConnectedBy is the display name of the member who connected this
+	// instance, disclosed only while they still belong to the workspace —
+	// same attribution rule as GitHub installations.
+	ConnectedBy string `json:"connected_by,omitempty"`
+	WebhookURL  string `json:"webhook_url"`
+	WebhookPath string `json:"webhook_path"`
+	CreatedAt   string `json:"created_at"`
 }
 
 // VCSConnectResponse embeds the stored connection plus the one-time plaintext
@@ -135,9 +140,14 @@ func (h *Handler) ListVCSConnections(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list connections")
 		return
 	}
+	names := h.vcsConnectorNames(r.Context(), wsUUID)
 	out := make([]VCSConnectionResponse, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, h.vcsConnectionToResponse(row))
+		resp := h.vcsConnectionToResponse(row)
+		if row.ConnectedByID.Valid {
+			resp.ConnectedBy = names[uuidToString(row.ConnectedByID)]
+		}
+		out = append(out, resp)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"connections": out,
@@ -259,11 +269,42 @@ func (h *Handler) ConnectVCS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := h.vcsConnectionToResponse(conn)
+	if conn.ConnectedByID.Valid {
+		resp.ConnectedBy = h.vcsConnectorNames(r.Context(), wsUUID)[uuidToString(conn.ConnectedByID)]
+	}
 	h.publish(protocol.EventVCSConnectionCreated, workspaceID, "system", "", map[string]any{"id": resp.ID})
 	writeJSON(w, http.StatusOK, VCSConnectResponse{
 		VCSConnectionResponse: resp,
 		WebhookSecret:         webhookSecret,
 	})
+}
+
+// vcsConnectorNames maps workspace member user ids to their display names so
+// a VCS connection can be attributed to whoever connected it, matching the
+// GitHub installation list. Only current members are disclosed.
+func (h *Handler) vcsConnectorNames(ctx context.Context, workspaceID pgtype.UUID) map[string]string {
+	rows, err := h.DB.Query(ctx, `
+		SELECT m.user_id, COALESCE(u.name, '')::text
+		FROM member m
+		JOIN "user" u ON u.id = m.user_id
+		WHERE m.workspace_id = $1`, workspaceID)
+	if err != nil {
+		slog.Warn("vcs: list connector names failed", "err", err)
+		return nil
+	}
+	defer rows.Close()
+	names := map[string]string{}
+	for rows.Next() {
+		var userID pgtype.UUID
+		var name string
+		if err := rows.Scan(&userID, &name); err != nil {
+			continue
+		}
+		if name != "" {
+			names[uuidToString(userID)] = name
+		}
+	}
+	return names
 }
 
 // vcsValidationFailureMessage explains a ValidateToken failure other than a
@@ -363,6 +404,9 @@ func (h *Handler) RotateVCSConnectionWebhook(w http.ResponseWriter, r *http.Requ
 	}
 
 	resp := h.vcsConnectionToResponse(updated)
+	if updated.ConnectedByID.Valid {
+		resp.ConnectedBy = h.vcsConnectorNames(r.Context(), wsUUID)[uuidToString(updated.ConnectedByID)]
+	}
 	h.publish(protocol.EventVCSConnectionCreated, workspaceID, "system", "", map[string]any{"id": resp.ID})
 	writeJSON(w, http.StatusOK, VCSConnectResponse{
 		VCSConnectionResponse: resp,

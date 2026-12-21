@@ -27,30 +27,36 @@ const (
 )
 
 // prAutoLinkStatus mirrors the gates the webhook handlers apply before they
-// link a PR: a Git host connection links on its own (connecting it is the
-// opt-in), while a GitHub App installation links only while the workspace's
-// GitHub and auto-link settings are on.
+// link a PR. Auto-linking is a workspace-level setting shared by every
+// provider: while it is off, no PR links, whichever host it came from. On top
+// of that, a GitHub App installation links only while the GitHub master switch
+// is on, whereas a Git host connection has no master switch of its own
+// (connecting it is the opt-in).
 func (h *Handler) prAutoLinkStatus(ctx context.Context, ws db.Workspace) (prAutoLinkResponse, error) {
+	hasVCSConnection := false
 	if h.isVCSAvailable() {
 		conns, err := h.Queries.ListVCSConnectionsByWorkspace(ctx, ws.ID)
 		if err != nil {
 			return prAutoLinkResponse{}, err
 		}
-		if len(conns) > 0 {
-			return prAutoLinkResponse{Active: true}, nil
-		}
+		hasVCSConnection = len(conns) > 0
 	}
 	insts, err := h.Queries.ListGitHubInstallationsByWorkspace(ctx, ws.ID)
 	if err != nil {
 		return prAutoLinkResponse{}, err
 	}
-	if len(insts) == 0 {
+	if !hasVCSConnection && len(insts) == 0 {
 		return prAutoLinkResponse{Reason: prAutoLinkReasonNoIntegration}, nil
 	}
 	// Same reading as the webhook's link step: an unreadable settings blob
 	// keeps the default (on).
-	autoLink, _ := autoLinkPRsEnabledForWorkspace(ws)
-	if !githubFeaturesEnabled(ws) || !autoLink {
+	autoLink, _ := prAutoLinkEnabledForWorkspace(ws)
+	if !autoLink {
+		return prAutoLinkResponse{Reason: prAutoLinkReasonDisabled}, nil
+	}
+	// GitHub links only while its master switch is on; a paused GitHub with no
+	// Git host connection to fall back on means nothing can link.
+	if !hasVCSConnection && !githubFeaturesEnabled(ws) {
 		return prAutoLinkResponse{Reason: prAutoLinkReasonDisabled}, nil
 	}
 	return prAutoLinkResponse{Active: true}, nil

@@ -48,6 +48,7 @@ import type { ConnectVCSResponse, VCSProvider } from "@multica/core/types";
 import { useT } from "../../i18n";
 import { SettingsRow } from "./settings-layout";
 import { HostMark, HostStatus } from "./code-host";
+import { RdcloudRepoPicker } from "./rdcloud-repo-picker";
 
 const PROVIDERS: VCSProvider[] = ["forgejo", "gitea", "gitlab", "rdcloud"];
 const PROVIDER_LABELS: Record<VCSProvider, string> = {
@@ -96,6 +97,7 @@ export function VCSConnectionRows() {
   const [rotating, setRotating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [repoPickerConnection, setRepoPickerConnection] = useState<string | null>(null);
 
   async function handleConnect() {
     if (connecting || !instanceUrl.trim() || !token.trim()) return;
@@ -197,6 +199,12 @@ export function VCSConnectionRows() {
           description={
             <span className="block break-all pl-12">
               {t(($) => $.vcs.connected_as, { login: c.account_login })}
+              {c.connected_by ? (
+                <>
+                  {" · "}
+                  {t(($) => $.github.connected_by, { name: c.connected_by })}
+                </>
+              ) : null}
             </span>
           }
         >
@@ -214,6 +222,15 @@ export function VCSConnectionRows() {
                 <MoreHorizontal />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-auto">
+                {c.provider === "rdcloud" ? (
+                  <>
+                    <DropdownMenuItem onClick={() => setRepoPickerConnection(c.id)}>
+                      <FolderGit2 />
+                      {t(($) => $.vcs.browse_repositories)}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                ) : null}
                 <DropdownMenuItem onClick={() => setRotateTarget(c.id)}>
                   <RefreshCw />
                   {t(($) => $.vcs.regenerate_webhook)}
@@ -392,15 +409,23 @@ export function VCSConnectionRows() {
                 onCopy={copy}
                 copyLabel={t(($) => $.vcs.copy)}
               />
-              <CopyField
-                id="vcs-webhook-secret"
-                label={t(($) => $.vcs.webhook_secret_label)}
-                value={webhook.webhook_secret}
-                onCopy={copy}
-                copyLabel={t(($) => $.vcs.copy)}
-                mono
-              />
-              <p className="text-caption text-warning">{t(($) => $.vcs.webhook_secret_warning)}</p>
+              {webhook.provider === "rdcloud" ? (
+                <p className="text-caption text-muted-foreground">
+                  {t(($) => $.vcs.rdcloud_webhook_hint)}
+                </p>
+              ) : (
+                <>
+                  <CopyField
+                    id="vcs-webhook-secret"
+                    label={t(($) => $.vcs.webhook_secret_label)}
+                    value={webhook.webhook_secret}
+                    onCopy={copy}
+                    copyLabel={t(($) => $.vcs.copy)}
+                    mono
+                  />
+                  <p className="text-caption text-warning">{t(($) => $.vcs.webhook_secret_warning)}</p>
+                </>
+              )}
             </div>
           ) : null}
           <DialogFooter>
@@ -441,8 +466,7 @@ export function VCSConnectionRows() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t(($) => $.vcs.disconnect_confirm_title)}</AlertDialogTitle>
-            <AlertDialogDescription>
+            <AlertDialogTitle>{t(($) => $.vcs.disconnect_confirm_title)}</AlertDialogTitle>            <AlertDialogDescription>
               {t(($) => $.vcs.disconnect_confirm_description)}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -456,6 +480,16 @@ export function VCSConnectionRows() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {repoPickerConnection ? (
+        <RdcloudRepoPicker
+          connectionId={repoPickerConnection}
+          open
+          onOpenChange={(next) => {
+            if (!next) setRepoPickerConnection(null);
+          }}
+        />
+      ) : null}
     </>
   );
 }

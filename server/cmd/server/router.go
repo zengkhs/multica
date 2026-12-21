@@ -1807,6 +1807,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// purpose: the bearer token in the URL path IS the credential. Workspace
 	// context is derived from the trigger row, never from request headers.
 	r.Post("/api/webhooks/autopilots/{token}", h.HandleAutopilotWebhook)
+	// SRD Cloud message-center push ingress: same credential model, but the
+	// body is a CloudEvents 1.0 batch (JSON array) and the contract's
+	// response semantics differ (5xx retried, 4xx recorded as permanent
+	// errors, so overload answers 503 — never 429).
+	r.Post("/api/webhooks/srdcloud/{token}", h.HandleSrdcloudWebhook)
 	// Runtime host bootstrap: a freshly provisioned per-user container
 	// exchanges its one-time secret (hashed at rest, 5-minute TTL, single
 	// use) for an owner PAT + credential-gateway virtual key. The secret in
@@ -1916,6 +1921,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Post("/workspaces/{workspaceId}/issues/gc-check", h.BatchIssueGCCheck)
 		r.Post("/workspaces/{workspaceId}/gc-check", h.BatchWorkspaceGCCheck)
 		r.Post("/workspaces/{workspaceId}/github/repo-token", h.IssueDaemonGitHubRepoToken)
+		r.Post("/workspaces/{workspaceId}/vcs/repo-token", h.IssueDaemonVCSRepoToken)
 		r.Get("/issues/{issueId}/gc-check", h.GetIssueGCCheck)
 		r.Get("/chat-sessions/{sessionId}/gc-check", h.GetChatSessionGCCheck)
 		r.Get("/autopilot-runs/{runId}/gc-check", h.GetAutopilotRunGCCheck)
@@ -2221,6 +2227,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Delete("/qoder", h.DisconnectQoderConnection)
 					r.Post("/vcs/connections/{connectionId}/rotate-webhook", h.RotateVCSConnectionWebhook)
 					r.Delete("/vcs/connections/{connectionId}", h.DeleteVCSConnection)
+					// 研发云 repository browsing for the connect flow (admin-only).
+					r.Get("/vcs/connections/{connectionId}/rdcloud/projects", h.ListRdcloudProjects)
+					r.Get("/vcs/connections/{connectionId}/rdcloud/repositories", h.ListRdcloudRepositories)
 				})
 
 				// Chat-platform bots (Lark through Telegram) are installed, bound and

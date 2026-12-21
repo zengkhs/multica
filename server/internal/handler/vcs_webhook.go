@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,7 +45,8 @@ func vcsPullRequestToResponse(p db.VcsPullRequest) GitHubPullRequestResponse {
 		ClosedAt:         timestampToPtr(p.ClosedAt),
 		PRCreatedAt:      timestampToString(p.PrCreatedAt),
 		PRUpdatedAt:      timestampToString(p.PrUpdatedAt),
-		MergeableState:   nil,
+		MergeableState:   strPtrOrNil(p.MergeableState),
+		Mergeable:        strPtrOrNil(p.MergeableState),
 		ChecksConclusion: nil,
 		Additions:        p.Additions,
 		Deletions:        p.Deletions,
@@ -71,7 +74,8 @@ func vcsPullRequestRowToResponse(p db.ListVCSPullRequestsByIssueRow) GitHubPullR
 		ClosedAt:         timestampToPtr(p.ClosedAt),
 		PRCreatedAt:      timestampToString(p.PrCreatedAt),
 		PRUpdatedAt:      timestampToString(p.PrUpdatedAt),
-		MergeableState:   nil,
+		MergeableState:   strPtrOrNil(p.MergeableState),
+		Mergeable:        strPtrOrNil(p.MergeableState),
 		ChecksConclusion: aggregateChecksConclusion(p.ChecksFailed, p.ChecksPassed, p.ChecksPending, p.ChecksTotal),
 		ChecksTotal:      p.ChecksTotal,
 		ChecksPassed:     p.ChecksPassed,
@@ -126,6 +130,15 @@ func (h *Handler) HandleVCSWebhook(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		slog.Error("vcs: connection has unknown provider", "provider", conn.Provider)
 		writeError(w, http.StatusInternalServerError, "unknown provider")
+		return
+	}
+
+	// 研发云消息中心 pushes CloudEvents 1.0 batches with no signature headers
+	// (the connection URL is the credential). Hand the batch to the provider's
+	// batch adapter before signature verification; every other provider keeps
+	// the signed single-payload path below.
+	if batchParser, ok := provider.(vcs.CloudEventBatchParser); ok && isCloudEventsBatch(r, body) {
+		h.handleVCSCloudEventBatch(w, r, conn, provider, batchParser, body)
 		return
 	}
 
@@ -197,6 +210,69 @@ func (h *Handler) HandleVCSWebhook(w http.ResponseWriter, r *http.Request) {
 // vcsWebhookLookupBudget caps the provider calls one pull request event can make
 // (system-hook access check plus diff stats lookup).
 const vcsWebhookLookupBudget = 5 * time.Second
+
+// isCloudEventsBatch reports whether the request is a CloudEvents 1.0 batch
+// push: the message center sets application/cloudevents-batch+json, and the
+// body is a JSON array. The body check keeps the route working behind proxies
+// that drop or rewrite the content type.
+func isCloudEventsBatch(r *http.Request, body []byte) bool {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/cloudevents-batch+json") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && trimmed[0] == '['
+}
+
+// handleVCSCloudEventBatch serves a 研发云 message-center push: one request
+// carries N events. An empty batch is the subscription reachability probe and
+// answers 200 immediately. A malformed batch answers 400 (the sender records a
+// permanent error instead of retrying); per-event parse failures are skipped
+// and acknowledged so one poison event cannot wedge the subscription. Success
+// is 200 — the sender retries only on 5xx.
+func (h *Handler) handleVCSCloudEventBatch(w http.ResponseWriter, r *http.Request, conn db.VcsConnection, provider vcs.Provider, parser vcs.CloudEventBatchParser, body []byte) {
+	events, err := parser.ParseCloudEventBatch(body)
+	if err != nil {
+		slog.Warn("vcs: bad cloudevents batch", "provider", conn.Provider, "err", err)
+		writeError(w, http.StatusBadRequest, "invalid cloudevents batch")
+		return
+	}
+	if len(events) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "accepted", "accepted": 0})
+		return
+	}
+	lookupCtx, cancelLookups := context.WithTimeout(r.Context(), vcsWebhookLookupBudget)
+	defer cancelLookups()
+	accepted := 0
+	for _, ev := range events {
+		switch {
+		case ev.PullRequest != nil:
+			pr := *ev.PullRequest
+			if pr.HTMLURL == "" {
+				pr.HTMLURL = rdcloudFallbackMRURL(conn.InstanceUrl, pr)
+			}
+			pr = h.fillVCSPullRequestStats(lookupCtx, conn, provider, pr)
+			h.mirrorVCSPullRequest(r.Context(), conn, pr)
+			accepted++
+		case ev.CIStatus != nil:
+			h.mirrorVCSCIStatus(r.Context(), conn, *ev.CIStatus)
+			accepted++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "accepted", "accepted": accepted})
+}
+
+// rdcloudFallbackMRURL builds a best-effort browser URL when a 研发云 event
+// carries no link of its own. The platform's open API exposes no merge request
+// URL field, so this follows the code-host layout; a payload that carries a
+// url/webUrl always wins.
+func rdcloudFallbackMRURL(instanceURL string, ev vcs.PullRequestEvent) string {
+	base := strings.TrimRight(strings.TrimSpace(instanceURL), "/")
+	if base == "" || ev.RepoOwner == "" || ev.RepoName == "" || ev.Number == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%s/merge_requests/%d", base, ev.RepoOwner, ev.RepoName, ev.Number)
+}
 
 // fillVCSPullRequestStats looks up diff stats for providers whose webhook
 // payload omits them (GitLab). The lookup is best effort: on failure the event
@@ -319,6 +395,7 @@ func (h *Handler) mirrorVCSPullRequest(ctx context.Context, conn db.VcsConnectio
 		Deletions:       ev.Deletions,
 		ChangedFiles:    ev.ChangedFiles,
 		HeadSha:         ev.HeadSHA,
+		MergeableState:  ev.MergeableState,
 	})
 	if err != nil {
 		slog.Warn("vcs: upsert pr failed", "err", err)
@@ -343,41 +420,54 @@ func (h *Handler) mirrorVCSPullRequest(ctx context.Context, conn db.VcsConnectio
 	resp := vcsPullRequestToResponse(pr)
 
 	// Auto-link to issues by identifiers in the title, branch, and closing
-	// keywords. Connecting a provider is the opt-in, so there is no separate
-	// per-workspace flag. The issue-side machinery is shared with GitHub
-	// (reconcileAutoLinks, maybeAutoCompleteIssue). A connection belongs to
-	// exactly one workspace, so there is no cross-workspace ambiguity to settle.
+	// keywords. Auto-linking is a workspace-level setting shared with the
+	// GitHub webhook, so a workspace that turned it off links nothing here
+	// either; an unreadable settings blob fails closed and leaves links and
+	// statuses unchanged for this delivery. The issue-side machinery is shared
+	// with GitHub (reconcileAutoLinks, maybeAutoCompleteIssue). A connection
+	// belongs to exactly one workspace, so there is no cross-workspace
+	// ambiguity to settle.
 	linkedIssueIDs := make([]string, 0)
 	ws, err := h.Queries.GetWorkspace(ctx, conn.WorkspaceID)
 	if err == nil {
-		var touched map[pgtype.UUID]struct{}
-		idents := prClaimedIdentifiers(ev.Title, ev.Body, ev.Branch)
-		linkedIssueIDs, touched = h.reconcileAutoLinks(ctx, ws, pr.ID, ev.State, prAutoLinkInput{
-			idents:    idents,
-			permits:   func(string) bool { return true },
-			ambiguous: func(string) bool { return false },
-			link: func(issueID pgtype.UUID) (int64, error) {
-				return h.Queries.LinkIssueToVCSPullRequest(ctx, db.LinkIssueToVCSPullRequestParams{IssueID: issueID, PullRequestID: pr.ID})
-			},
-			unlink: func(issueID pgtype.UUID) (int64, error) {
-				return h.Queries.UnlinkIssueFromVCSPullRequest(ctx, db.UnlinkIssueFromVCSPullRequestParams{IssueID: issueID, PullRequestID: pr.ID})
-			},
-			listAuto: func() ([]pgtype.UUID, error) {
-				return h.Queries.ListAutoLinkedIssueIDsForVCSPullRequest(ctx, pr.ID)
-			},
-		})
-		if ev.State == "merged" && prevState != "merged" {
-			issueIDs, err := h.Queries.ListIssueIDsForVCSPullRequest(ctx, pr.ID)
-			if err != nil {
-				slog.Warn("vcs: list linked issues failed", "err", err)
+		autoLink, settingsErr := prAutoLinkEnabledForWorkspace(ws)
+		if settingsErr != nil {
+			slog.Warn("vcs: cannot read workspace auto-link setting, leaving links unchanged for this delivery",
+				"err", settingsErr, "workspace_id", workspaceID)
+		} else {
+			touched := map[pgtype.UUID]struct{}{}
+			if autoLink {
+				idents := prClaimedIdentifiers(ev.Title, ev.Body, ev.Branch)
+				linkedIssueIDs, touched = h.reconcileAutoLinks(ctx, ws, pr.ID, ev.State, prAutoLinkInput{
+					idents:    idents,
+					permits:   func(string) bool { return true },
+					ambiguous: func(string) bool { return false },
+					link: func(issueID pgtype.UUID) (int64, error) {
+						return h.Queries.LinkIssueToVCSPullRequest(ctx, db.LinkIssueToVCSPullRequestParams{IssueID: issueID, PullRequestID: pr.ID})
+					},
+					unlink: func(issueID pgtype.UUID) (int64, error) {
+						return h.Queries.UnlinkIssueFromVCSPullRequest(ctx, db.UnlinkIssueFromVCSPullRequestParams{IssueID: issueID, PullRequestID: pr.ID})
+					},
+					listAuto: func() ([]pgtype.UUID, error) {
+						return h.Queries.ListAutoLinkedIssueIDsForVCSPullRequest(ctx, pr.ID)
+					},
+				})
 			}
-			for _, id := range issueIDs {
-				touched[id] = struct{}{}
+			// A merge is a PR event for every issue this PR is already linked
+			// to, manual links included — even with auto-link off.
+			if ev.State == "merged" && prevState != "merged" {
+				issueIDs, err := h.Queries.ListIssueIDsForVCSPullRequest(ctx, pr.ID)
+				if err != nil {
+					slog.Warn("vcs: list linked issues failed", "err", err)
+				}
+				for _, id := range issueIDs {
+					touched[id] = struct{}{}
+				}
 			}
-		}
-		resolver := issuestatus.NewResolver(conn.WorkspaceID)
-		for issueID := range touched {
-			h.maybeAutoCompleteIssue(ctx, conn.WorkspaceID, issueID, resolver)
+			resolver := issuestatus.NewResolver(conn.WorkspaceID)
+			for issueID := range touched {
+				h.maybeAutoCompleteIssue(ctx, conn.WorkspaceID, issueID, resolver)
+			}
 		}
 	} else {
 		slog.Warn("vcs: load workspace failed", "err", err)

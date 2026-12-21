@@ -79,7 +79,7 @@ func TestCodefreeoMcpConfigLoadsJSONCAndAgentWins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	merged, err := mergeRuntimeAndAgentMcpConfig("codefreeo", "", json.RawMessage(`{"mcp":{"shared":{"command":"agent-shared"},"agent-only":{"command":"agent-cmd"}}}`))
+	merged, err := mergeRuntimeAndAgentMcpConfig("codefreeo", "", json.RawMessage(`{"mcp":{"shared":{"command":"agent-shared"},"agent-only":{"command":"agent-cmd"}}}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

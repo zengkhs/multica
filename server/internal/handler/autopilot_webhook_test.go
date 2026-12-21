@@ -247,6 +247,27 @@ func TestWebhookEventAllowedByTriggerScope_AnyActionWhenEmpty(t *testing.T) {
 	}
 }
 
+// srdcloud CloudEvents pushes carry dotted full types like
+// "code.notify.ref-updated". A filter naming the full string must match it
+// verbatim; pre-fix the splitter treated "code" as the event name and every
+// such filter failed closed.
+func TestWebhookEventAllowedByTriggerScope_FullEventExactMatch(t *testing.T) {
+	filters := []byte(`[{"event":"code.notify.ref-updated"}]`)
+	env := WebhookEnvelope{Event: "code.notify.ref-updated", EventPayload: json.RawMessage(`{}`)}
+	if !evaluateWebhookTriggerScope(filters, env).Allowed {
+		t.Fatal("a filter naming the full CloudEvent type must match it exactly")
+	}
+	other := WebhookEnvelope{Event: "code.notify.mr-created", EventPayload: json.RawMessage(`{}`)}
+	if evaluateWebhookTriggerScope(filters, other).Allowed {
+		t.Fatal("a different full type must not match")
+	}
+	// The legacy split-name + action arm keeps working alongside exact match.
+	legacy := []byte(`[{"event":"code","actions":["notify.ref-updated"]}]`)
+	if !evaluateWebhookTriggerScope(legacy, env).Allowed {
+		t.Fatal("split-name + action matching must keep working")
+	}
+}
+
 // TestWebhookEventAllowedByTriggerScope_MultipleFiltersSameEvent pins the
 // fix for PR #3231 review: the matcher used to return false as soon as it
 // hit the first event-name match whose actions didn't line up, which made

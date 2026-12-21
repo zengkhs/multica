@@ -79,6 +79,10 @@ type PullRequestEvent struct {
 	ClosedAt        string
 	CreatedAt       string
 	UpdatedAt       string
+	// MergeableState is the provider's conflict verdict for the PR's current
+	// head, normalized to "conflicting" | "mergeable" | "" (unknown). Only
+	// providers whose payload carries mergeability fill it in.
+	MergeableState string
 }
 
 // Terminal reports whether this event is the PR's merge/close event, after
@@ -153,6 +157,29 @@ type PullRequestStats struct {
 	Additions    int32
 	Deletions    int32
 	ChangedFiles int32
+}
+
+// CloudEvent is one event from a CloudEvents 1.0 batch push (研发云消息中心).
+// At most one of PullRequest / CIStatus is set; an event the adapter does not
+// model carries neither and is acknowledged without side effects.
+type CloudEvent struct {
+	ID     string
+	Source string
+	Type   string
+	Time   string
+
+	PullRequest *PullRequestEvent
+	CIStatus    *CIStatusEvent
+}
+
+// CloudEventBatchParser is implemented by providers whose events arrive as a
+// CloudEvents 1.0 batch (研发云消息中心) instead of one signed request. The
+// message center sends no signature headers — the connection's webhook URL is
+// the credential — so the handler routes a batch body to the parser before
+// signature verification, and the parser maps each event's type + data onto
+// the same normalized events the single-payload providers produce.
+type CloudEventBatchParser interface {
+	ParseCloudEventBatch(body []byte) ([]CloudEvent, error)
 }
 
 // registry maps a Kind to its Provider. Populated by package init in the

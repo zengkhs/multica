@@ -811,6 +811,159 @@ func TestVCSWebhook_CommitStatusMirrors(t *testing.T) {
 	}
 }
 
+// Auto-linking is a workspace-level setting shared with the GitHub webhook:
+// turning it off stops a Git host connection from writing new links, while the
+// PR itself is still mirrored so the list keeps its history.
+func TestVCSWebhook_AutoLinkOffSkipsLinks(t *testing.T) {
+	ctx := context.Background()
+	box := withVCSBox(t)
+	connID := seedVCSConnection(t, ctx, box, "forgejo", "https://forgejo.test")
+	issue := newVCSIssue(t, "Forgejo auto-link off")
+	t.Cleanup(func() { cleanupVCS(ctx, issue.ID) })
+
+	var previous []byte
+	if err := testPool.QueryRow(ctx, `SELECT settings FROM workspace WHERE id = $1`, testWorkspaceID).Scan(&previous); err != nil {
+		t.Fatalf("read workspace settings: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `UPDATE workspace SET settings = $1 WHERE id = $2`, previous, testWorkspaceID)
+	})
+	dbfx.Exec(t, `UPDATE workspace SET settings = COALESCE(settings, '{}'::jsonb) || '{"github_auto_link_prs_enabled": false}'::jsonb WHERE id = $1`, testWorkspaceID)
+
+	raw, _ := json.Marshal(map[string]any{
+		"action": "opened",
+		"pull_request": map[string]any{
+			"number": 21, "html_url": "https://forgejo.test/acme/widget/pulls/21",
+			"title": "Fix " + issue.Identifier, "body": "Closes " + issue.Identifier,
+			"state": "open", "merged": false,
+			"created_at": "2026-05-01T00:00:00Z", "updated_at": "2026-05-01T00:00:00Z",
+			"head": map[string]any{"ref": "fix/auto-link-off", "sha": "off21"},
+			"user": map[string]any{"username": "octo"},
+		},
+		"repository": map[string]any{"name": "widget", "owner": map[string]any{"username": "acme"}},
+	})
+	w := httptest.NewRecorder()
+	testHandler.HandleVCSWebhook(w, vcsWebhookReq(connID, map[string]string{
+		"X-Gitea-Event": "pull_request", "X-Gitea-Signature": giteaSig(raw),
+	}, raw))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	var links, stored int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM issue_vcs_pull_request WHERE issue_id = $1`, issue.ID).Scan(&links); err != nil {
+		t.Fatalf("count links: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM vcs_pull_request WHERE connection_id = $1`, connID).Scan(&stored); err != nil {
+		t.Fatalf("count PRs: %v", err)
+	}
+	if links != 0 {
+		t.Errorf("auto-link off must not link the PR, got %d links", links)
+	}
+	if stored != 1 {
+		t.Errorf("the PR itself must still be mirrored, got %d rows", stored)
+	}
+}
+
+// 研发云消息中心 pushes a CloudEvents 1.0 batch with no signature headers:
+// one request carries a merge request event and a pipeline event, and both
+// must land through the shared mirror logic (PR row, issue link, CI status).
+func TestVCSWebhook_RdcloudCloudEventsBatch(t *testing.T) {
+	ctx := context.Background()
+	box := withVCSBox(t)
+	connID := seedVCSConnection(t, ctx, box, "rdcloud", "https://code.srdcloud.cn")
+	issue := newVCSIssue(t, "研发云 CloudEvents MR")
+	t.Cleanup(func() { cleanupVCS(ctx, issue.ID) })
+	// Diff-stats lookup is best-effort; keep the capability-open client
+	// disabled so this test never reaches the network.
+	t.Setenv("SRDCLOUD_ACCOUNT", "")
+	t.Setenv("SRDCLOUD_SECRET", "")
+
+	raw, _ := json.Marshal([]map[string]any{
+		{
+			"id": "evt-1", "source": "code", "specversion": "1.0",
+			"type": "code.notify.merge-request-created",
+			"time": "2026-05-11T09:12:28Z",
+			"data": map[string]any{
+				"id": 1895, "repoFullName": "zzzhhw/iotc",
+				"title":       "Fix login " + issue.Identifier,
+				"description": "Closes " + issue.Identifier,
+				"resourceBranchName": "fix/login", "resourceCommitId": "abc123",
+				"mergeRequestStatus": 1, "mergeRequestResult": 0,
+				"createTime": "2026-05-11 17:12:28", "updateTime": "2026-05-11 17:20:00",
+			},
+		},
+		{
+			"id": "evt-2", "source": "code", "specversion": "1.0",
+			"type": "code.notify.pipeline-finished",
+			"data": map[string]any{
+				"sha": "abc123", "status": "success", "pipelineName": "build",
+				"finishedAt": "2026-05-11T09:30:00Z",
+			},
+		},
+	})
+	w := httptest.NewRecorder()
+	testHandler.HandleVCSWebhook(w, vcsWebhookReq(connID, map[string]string{
+		"Content-Type": "application/cloudevents-batch+json",
+	}, raw))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	var ack struct {
+		Status   string `json:"status"`
+		Accepted int    `json:"accepted"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &ack); err != nil {
+		t.Fatalf("decode ack: %v", err)
+	}
+	if ack.Accepted != 2 {
+		t.Errorf("accepted = %d, want 2", ack.Accepted)
+	}
+
+	rows, err := testHandler.Queries.ListVCSPullRequestsByIssue(ctx, parseUUID(issue.ID))
+	if err != nil {
+		t.Fatalf("ListVCSPullRequestsByIssue: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 linked PR, got %d", len(rows))
+	}
+	if rows[0].Provider != "rdcloud" || rows[0].PrNumber != 1895 || rows[0].State != "open" {
+		t.Errorf("unexpected PR row: %+v", rows[0])
+	}
+	if rows[0].HtmlUrl == "" {
+		t.Error("expected a fallback merge request URL when the payload carries none")
+	}
+	if rows[0].ChecksTotal != 1 || rows[0].ChecksPassed != 1 {
+		t.Errorf("checks = %d/%d, want 1/1", rows[0].ChecksPassed, rows[0].ChecksTotal)
+	}
+}
+
+// The message center probes a new subscription with an empty JSON array and
+// expects a plain 200. A malformed batch is a 400 so the sender records a
+// permanent error instead of retrying.
+func TestVCSWebhook_RdcloudCloudEventsProbeAndBadBatch(t *testing.T) {
+	ctx := context.Background()
+	box := withVCSBox(t)
+	connID := seedVCSConnection(t, ctx, box, "rdcloud", "https://code.srdcloud.cn")
+	t.Cleanup(func() { cleanupVCS(ctx, "") })
+
+	probe := httptest.NewRecorder()
+	testHandler.HandleVCSWebhook(probe, vcsWebhookReq(connID, map[string]string{
+		"Content-Type": "application/cloudevents-batch+json",
+	}, []byte(`[]`)))
+	if probe.Code != http.StatusOK {
+		t.Fatalf("probe: expected 200, got %d (%s)", probe.Code, probe.Body.String())
+	}
+
+	bad := httptest.NewRecorder()
+	testHandler.HandleVCSWebhook(bad, vcsWebhookReq(connID, map[string]string{
+		"Content-Type": "application/cloudevents-batch+json",
+	}, []byte(`{"not":"a batch"}`)))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("bad batch: expected 400, got %d (%s)", bad.Code, bad.Body.String())
+	}
+}
+
 func TestVCSWebhook_BadSignature(t *testing.T) {
 	ctx := context.Background()
 	box := withVCSBox(t)

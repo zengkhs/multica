@@ -1093,6 +1093,16 @@ func TestListPullRequestsForIssueReportsAutoLink(t *testing.T) {
 		dbfx.Exec(t, `UPDATE workspace SET settings = COALESCE(settings, '{}'::jsonb) || '{"github_enabled": false}'::jsonb WHERE id = $1`, testWorkspaceID)
 		wantAutoLink(t, issue.ID, prAutoLinkResponse{Active: true})
 	})
+
+	t.Run("Git host connection honors auto-link off", func(t *testing.T) {
+		restoreSettings(t)
+		box := withVCSBox(t)
+		seedVCSConnection(t, ctx, box, "gitea", "https://gitea.auto-link-off.test")
+		t.Cleanup(func() { cleanupVCS(context.Background(), "") })
+		issue := prAutoCompleteTestIssue(t, "auto-link status: Git host auto-link off", 0)
+		dbfx.Exec(t, `UPDATE workspace SET settings = COALESCE(settings, '{}'::jsonb) || '{"github_auto_link_prs_enabled": false}'::jsonb WHERE id = $1`, testWorkspaceID)
+		wantAutoLink(t, issue.ID, prAutoLinkResponse{Reason: prAutoLinkReasonDisabled})
+	})
 }
 
 func listIssuePRsForTest(t *testing.T, issueID string) issuePullRequestsBodyForTest {

@@ -144,10 +144,11 @@ type AutopilotTriggerResponse struct {
 	// configured; clients then build the URL themselves from webhook_path
 	// plus their API base / current origin.
 	WebhookURL *string `json:"webhook_url"`
-	// Provider names the per-endpoint signing/dedupe convention. For now:
-	// "generic" (bearer URL only, Idempotency-Key for dedupe) or "github"
-	// (X-Hub-Signature-256 + X-GitHub-Delivery). Omitted for non-webhook
-	// triggers.
+	// Provider names the per-endpoint signing/dedupe convention:
+	// "generic" (bearer URL only, Idempotency-Key for dedupe), "github"
+	// (X-Hub-Signature-256 + X-GitHub-Delivery) or "srdcloud" (CloudEvents
+	// batch route, URL token only, source|id dedupe). Omitted for
+	// non-webhook triggers.
 	Provider *string `json:"provider"`
 	// HasSigningSecret indicates whether a signing secret is configured on
 	// the trigger. The secret itself is never returned — it is set via a
@@ -244,15 +245,15 @@ func (h *Handler) triggerToResponse(t db.AutopilotTrigger) AutopilotTriggerRespo
 		UpdatedAt:      timestampToString(t.UpdatedAt),
 	}
 	if t.Kind == "webhook" && t.WebhookToken.Valid && t.WebhookToken.String != "" {
-		path := webhookPathForToken(t.WebhookToken.String)
+		provider := t.Provider
+		if provider == "" {
+			provider = "generic"
+		}
+		path := webhookPathForToken(provider, t.WebhookToken.String)
 		resp.WebhookPath = &path
 		if h.cfg.PublicURL != "" {
 			full := h.cfg.PublicURL + path
 			resp.WebhookURL = &full
-		}
-		provider := t.Provider
-		if provider == "" {
-			provider = "generic"
 		}
 		resp.Provider = &provider
 		if t.SigningSecret.Valid && t.SigningSecret.String != "" {
@@ -318,10 +319,16 @@ func broadcastAutopilotTriggerResponse(resp AutopilotTriggerResponse) AutopilotT
 	return out
 }
 
-// webhookPathForToken composes the path used by the public ingress route.
-// Kept as a free function (no Handler receiver) so test code that builds
-// expected URLs without instantiating a Handler can call it.
-func webhookPathForToken(token string) string {
+// webhookPathForToken composes the path used by the public ingress route
+// for the trigger's provider. Kept as a free function (no Handler
+// receiver) so test code that builds expected URLs without instantiating a
+// Handler can call it.
+func webhookPathForToken(provider, token string) string {
+	if provider == "srdcloud" {
+		// SRD Cloud message-center pushes go through their own batch
+		// endpoint; the generic route 404s srdcloud triggers.
+		return "/api/webhooks/srdcloud/" + token
+	}
 	return "/api/webhooks/autopilots/" + token
 }
 
@@ -402,7 +409,7 @@ type CreateAutopilotTriggerRequest struct {
 	Timezone       *string `json:"timezone"`
 	Label          *string `json:"label"`
 	// Provider is currently only meaningful for kind=webhook. Allowed
-	// values: "generic" (default) or "github". Unset → "generic".
+	// values: "generic" (default), "github" or "srdcloud". Unset → "generic".
 	Provider *string `json:"provider"`
 	// EventFilters is an optional list of {event, actions?} scopes. Only
 	// meaningful for webhook triggers. nil/empty means "accept all events".
@@ -1684,7 +1691,7 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if !isAllowedWebhookProvider(*req.Provider) {
-			writeError(w, http.StatusBadRequest, "provider must be generic or github")
+			writeError(w, http.StatusBadRequest, "provider must be generic, github or srdcloud")
 			return
 		}
 		provider = *req.Provider
@@ -1867,7 +1874,7 @@ func (h *Handler) createWebhookTriggerWithMintedToken(
 
 func isAllowedWebhookProvider(p string) bool {
 	switch p {
-	case "generic", "github":
+	case "generic", "github", "srdcloud":
 		return true
 	default:
 		return false
@@ -2324,6 +2331,15 @@ func (h *Handler) SetAutopilotTriggerSigningSecret(w http.ResponseWriter, r *htt
 		return
 	}
 	secret := strings.TrimSpace(req.SigningSecret)
+	// The srdcloud push contract carries no signature headers — the URL
+	// token is the only credential. Storing a secret here would surface
+	// has_signing_secret=true while the batch ingress never verifies it,
+	// so reject loudly instead of persisting a dead configuration.
+	// Clearing an existing secret stays allowed.
+	if prev.Provider == "srdcloud" && secret != "" {
+		writeError(w, http.StatusBadRequest, "srdcloud triggers do not support signing secrets")
+		return
+	}
 	// 16 chars is the floor: enough to make brute force impractical for the
 	// SHA-256 HMAC but low enough not to reject providers that mint shorter
 	// keys (Slack signing secrets are 32 hex chars; GitHub recommends 32).

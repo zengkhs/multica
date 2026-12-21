@@ -383,6 +383,18 @@ func (h *Handler) HandleAutopilotWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Reverse provider guard: srdcloud triggers serve their CloudEvents
+	// batch route only. A srdcloud token hitting this single-event route
+	// is a credential mismatch — 404 with the same bad-credential debt as
+	// an unknown token, and no hint that the token exists.
+	if trigRow.Provider == "srdcloud" {
+		if ip != "" && h.WebhookIPRateLimiter != nil {
+			h.WebhookIPRateLimiter.Allow(r.Context(), ip)
+		}
+		writeError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+
 	middleware.SetWebhookTriggerID(r, uuidToString(trigRow.ID))
 
 	// 3. Body size cap + JSON validation. http.MaxBytesReader stops the read
@@ -770,6 +782,10 @@ func encodeWebhookEventFiltersAlways(filters []WebhookEventFilter) ([]byte, erro
 
 // evaluateWebhookTriggerScope records the first failing condition from the
 // first event/action-compatible row, unless a later row accepts the delivery.
+// A filter's event may name either the provider-split event name (e.g.
+// "pull_request") or the full normalized event string (e.g. the srdcloud
+// CloudEvents type "code.notify.ref-updated"); both arms are checked per
+// filter, so a full-type filter matches verbatim instead of being split.
 func evaluateWebhookTriggerScope(eventFilters []byte, envelope WebhookEnvelope) webhookFilterDecision {
 	if len(eventFilters) == 0 {
 		return webhookFilterDecision{Allowed: true}
@@ -793,7 +809,11 @@ func evaluateWebhookTriggerScope(eventFilters []byte, envelope WebhookEnvelope) 
 	payloadDecoded := false
 	decision := webhookFilterDecision{ReasonCode: "event_filtered"}
 	for filterIndex, f := range filters {
-		if f.Event != eventName {
+		// Exact full-string match is purely additive: such filters previously
+		// failed closed because splitWebhookEvent cuts "code.notify.ref-updated"
+		// into name="code" / action="notify.ref-updated". The split-name arm
+		// keeps legacy github/generic filters working unchanged.
+		if f.Event != eventName && f.Event != envelope.Event {
 			continue
 		}
 		if !webhookActionAllowed(f.Actions, actionCandidates) {

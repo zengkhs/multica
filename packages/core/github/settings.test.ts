@@ -27,7 +27,7 @@ describe("deriveGitHubSettings", () => {
     });
   });
 
-  it("master switch off forces every dependent flag off", () => {
+  it("master switch off gates only GitHub-specific flags, not provider-agnostic PR flags", () => {
     const got = deriveGitHubSettings(
       ws({
         github_enabled: false,
@@ -38,11 +38,27 @@ describe("deriveGitHubSettings", () => {
     );
     expect(got).toEqual({
       enabled: false,
-      prSidebar: false,
+      // The PR sidebar and auto-linking span every Git host, so pausing
+      // GitHub leaves them as configured (same rule as pr_merge_status).
+      prSidebar: true,
       coAuthor: false,
-      autoLinkPRs: false,
+      autoLinkPRs: true,
       agentGitIdentityMode: "host",
     });
+  });
+
+  it("keeps the PR switches independent of the GitHub master switch", () => {
+    expect(
+      deriveGitHubSettings(
+        ws({ github_enabled: false, github_pr_sidebar_enabled: false }),
+      ),
+    ).toMatchObject({ enabled: false, prSidebar: false, autoLinkPRs: true });
+
+    expect(
+      deriveGitHubSettings(
+        ws({ github_enabled: false, github_auto_link_prs_enabled: false }),
+      ),
+    ).toMatchObject({ enabled: false, prSidebar: true, autoLinkPRs: false });
   });
 
   it("each sub-flag can be flipped independently when master is on", () => {

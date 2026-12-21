@@ -3,13 +3,20 @@ import type { Workspace } from "../types";
 export type AgentGitIdentityMode = "bot" | "host";
 
 export interface GitHubSettings {
-  /** Master switch. When false, every UI affordance and side-effect is gated off. */
+  /** Master switch. When false, every GitHub integration affordance and side-effect is gated off. */
   enabled: boolean;
-  /** Issue-detail PR sidebar visibility. Implies `enabled`. */
+  /**
+   * Issue-detail PR sidebar visibility. Workspace-level and provider-agnostic
+   * (GitHub and self-hosted Git hosts share it), so it does not follow
+   * `enabled`.
+   */
   prSidebar: boolean;
   /** Co-authored-by trailer in agent commits. Implies `enabled`. */
   coAuthor: boolean;
-  /** Auto-link issues ↔ PRs from webhook payloads. Implies `enabled`. */
+  /**
+   * Auto-link issues ↔ PRs from webhook payloads. Workspace-level and
+   * provider-agnostic, so it does not follow `enabled`.
+   */
   autoLinkPRs: boolean;
   /**
    * Workspace agent Git execution identity mode (MUL-10855).
@@ -32,9 +39,11 @@ export function deriveGitHubSettings(
     s.agent_git_identity_mode === "bot" ? "bot" : "host";
   return {
     enabled,
-    prSidebar: enabled && s.github_pr_sidebar_enabled !== false,
+    // The PR sidebar and auto-linking span every Git provider, so the GitHub
+    // master switch does not turn them off (same rule as `pr_merge_status`).
+    prSidebar: s.github_pr_sidebar_enabled !== false,
     coAuthor: enabled && s.co_authored_by_enabled !== false,
-    autoLinkPRs: enabled && s.github_auto_link_prs_enabled !== false,
+    autoLinkPRs: s.github_auto_link_prs_enabled !== false,
     agentGitIdentityMode,
   };
 }

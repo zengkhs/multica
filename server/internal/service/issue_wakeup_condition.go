@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/integrations/vcs"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -64,7 +65,7 @@ var (
 	errPRSnapshotsUnavailable = errors.New("PR checks cannot be evaluated: GitHub snapshot refresh is unavailable on this server; ask the server administrator to configure the GitHub App snapshot client")
 	errPRNotLinked            = errors.New("No pull request is linked to this issue; link the PR to this issue (a parent issue's PR is not included), or wait for the linking webhook")
 	errPRSnapshotPending      = errors.New("PR check snapshot is not available yet; inspect this issue's pull-requests snapshot_available field and ask the server administrator to check snapshot refresh if it persists")
-	errPRConflictsUnsupported = errors.New("Merge conflicts can only be detected on GitHub pull requests; this issue links only self-hosted (Forgejo/Gitea/GitLab) pull requests")
+	errPRConflictsUnsupported = errors.New("Merge conflicts can only be detected on GitHub and 研发云 pull requests; the linked self-hosted (Forgejo/Gitea/GitLab) pull requests do not report mergeability")
 )
 
 func conditionDiagnostic(err error) bool {
@@ -328,14 +329,19 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 		if err = rows.Err(); err != nil {
 			return false, "", nil, err
 		}
-		// Self-hosted VCS pull requests (Forgejo/Gitea/GitLab) live in their own
-		// tables. Roll up each PR's commit statuses for its current head sha,
-		// grouped by PR id like ListVCSPullRequestsByIssue: any failed status =
-		// FAILURE, all passed (at least one) = SUCCESS, pending or none = not
-		// finished. PR numbers and shas can repeat across connections and
-		// repositories, so both the rollup and the fingerprint key on the PR id.
+		// Self-hosted VCS pull requests (Forgejo/Gitea/GitLab/研发云) live in
+		// their own tables. Roll up each PR's commit statuses for its current
+		// head sha, grouped by PR id like ListVCSPullRequestsByIssue: any
+		// failed status = FAILURE, all passed (at least one) = SUCCESS,
+		// pending or none = not finished. Mergeability comes from the stored
+		// mergeable_state column, which only providers whose payload carries a
+		// conflict verdict (研发云) fill in; the others leave it empty. PR
+		// numbers and shas can repeat across connections and repositories, so
+		// the rollup, the fingerprint key and the conflict verdict key on the
+		// PR id.
 		vcsLinked := 0
-		vcsRows, err := tx.Query(ctx, `SELECT pr.id,pr.pr_number,pr.provider,pr.state,pr.head_sha,
+		vcsMergeableCapable := false
+		vcsRows, err := tx.Query(ctx, `SELECT pr.id,pr.pr_number,pr.provider,pr.state,pr.head_sha,COALESCE(pr.mergeable_state,''),
 				COALESCE(SUM(CASE WHEN cs.state='failed' THEN 1 ELSE 0 END),0),
 				COALESCE(SUM(CASE WHEN cs.state='pending' THEN 1 ELSE 0 END),0),
 				COUNT(cs.state)
@@ -350,13 +356,16 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 		for vcsRows.Next() {
 			var id pgtype.UUID
 			var number int32
-			var provider, state, head string
+			var provider, state, head, mergeable string
 			var failed, pending, total int64
-			if err = vcsRows.Scan(&id, &number, &provider, &state, &head, &failed, &pending, &total); err != nil {
+			if err = vcsRows.Scan(&id, &number, &provider, &state, &head, &mergeable, &failed, &pending, &total); err != nil {
 				vcsRows.Close()
 				return false, "", nil, err
 			}
 			vcsLinked++
+			if vcsProviderReportsMergeability(provider) {
+				vcsMergeableCapable = true
+			}
 			switch c.Event {
 			case "merged":
 				if state == "merged" {
@@ -374,6 +383,20 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 				if head != "" && checks != "" {
 					keys = append(keys, fmt.Sprintf("vcs:%s@%s:%s", util.UUIDToString(id), head, finishedChecksKey(checks, total)))
 					prs = append(prs, map[string]any{"number": number, "provider": provider, "head_sha": head, "checks": strings.ToLower(checks)})
+				}
+			case "conflicts":
+				// Only an open (or draft) PR can still be blocked by conflicts.
+				if state != "open" && state != "draft" {
+					continue
+				}
+				// The verdict is stored against the PR's current head sha, so a
+				// push that changes the head starts over with an empty verdict
+				// (the upsert clears it); the head in the key keeps a stale
+				// verdict from carrying over.
+				if strings.EqualFold(mergeable, "conflicting") {
+					key := fmt.Sprintf("vcs:%s@%s:conflicting", util.UUIDToString(id), head)
+					keys = append(keys, key)
+					prs = append(prs, map[string]any{"number": number, "provider": provider, "head_sha": head, "mergeable": "conflicting"})
 				}
 			}
 		}
@@ -406,7 +429,12 @@ func (s *IssueWakeupService) evaluateCondition(ctx context.Context, tx pgx.Tx, q
 			if !githubChecks && linked > 0 {
 				return false, "", nil, errPRSnapshotsUnavailable
 			}
-			if c.Event == "conflicts" && linked == 0 {
+			// Conflicts need a provider that reports mergeability. GitHub PRs
+			// have it (when the snapshot client is configured), and among the
+			// VCS providers only 研发云 fills mergeable_state; an issue linked
+			// solely to Forgejo/Gitea/GitLab PRs can never satisfy the rule, so
+			// say so rather than wait forever.
+			if c.Event == "conflicts" && linked == 0 && vcsLinked > 0 && !vcsMergeableCapable {
 				return false, "", nil, errPRConflictsUnsupported
 			}
 			if c.Event != "merged" && missingSnapshot {
@@ -455,6 +483,14 @@ func finishedChecksKey(rollup string, checks int64) string {
 		return fmt.Sprintf("%s:%d", rollup, checks)
 	}
 	return rollup
+}
+
+// vcsProviderReportsMergeability reports whether a self-hosted VCS provider's
+// webhook carries a mergeability verdict that the handler stores on
+// vcs_pull_request.mergeable_state. 研发云 does; Forgejo/Gitea and GitLab do
+// not, so their rows always hold an empty verdict.
+func vcsProviderReportsMergeability(provider string) bool {
+	return vcs.Kind(provider) == vcs.KindRdcloud
 }
 
 // conditionHintSQL selects the event receipts a condition rule subscribes to.

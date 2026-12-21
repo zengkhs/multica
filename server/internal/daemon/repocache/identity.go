@@ -36,7 +36,11 @@ type GitIdentityConfig struct {
 	GitHubOwner         string
 	GitHubRepo          string
 	CredentialHelperURL string
-	CoAuthorTrailer     string
+	// CredentialScope is the URL scope the managed credential helper is
+	// installed under (e.g. "https://github.com" or "https://code.srdcloud.cn").
+	// Empty keeps the historical "https://github.com" scope.
+	CredentialScope string
+	CoAuthorTrailer string
 }
 
 // isolateWorktreeIdentityContext masks identity inherited from the shared cache
@@ -208,11 +212,15 @@ func writeManagedGitIdentityConfig(b *strings.Builder, gitDir string, gitID *Git
 	}
 	if gitID.CredentialHelperURL != "" {
 		helperPath := filepath.ToSlash(filepath.Join(gitDir, credentialHelperFileName))
+		credScope := strings.TrimSpace(gitID.CredentialScope)
+		if credScope == "" {
+			credScope = "https://github.com"
+		}
 		// Empty helper resets inherited global/system credential helpers so the
 		// host machine's keychain or gh helper is never consulted for this repo.
 		// Using a shell-quoted "!" command keeps helper paths containing spaces
 		// intact when Git passes the operation ("get") to sh -c.
-		b.WriteString("[credential \"https://github.com\"]\n")
+		b.WriteString("[credential \"" + credScope + "\"]\n")
 		b.WriteString("\tuseHttpPath = true\n")
 		b.WriteString("\thelper = \n")
 		fmt.Fprintf(b, "\thelper = %s\n", quoteGitConfig("!"+shellSingleQuoted(helperPath)))

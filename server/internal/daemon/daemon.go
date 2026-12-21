@@ -3651,7 +3651,10 @@ func (d *Daemon) workspaceCoAuthoredByEnabled(workspaceID string) bool {
 }
 
 // workspaceAgentGitIdentityMode returns "bot" when the workspace opted into
-// Managed Bot Git identity (with GitHub enabled) and "host" otherwise.
+// Managed Bot Git identity and "host" otherwise. The mode is not tied to the
+// GitHub master switch: self-hosted VCS connections (研发云) use the same
+// managed identity and credentials, and the GitHub switch only gates GitHub
+// itself.
 func (d *Daemon) workspaceAgentGitIdentityMode(workspaceID string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -3660,13 +3663,9 @@ func (d *Daemon) workspaceAgentGitIdentityMode(workspaceID string) string {
 		return "host"
 	}
 	var s struct {
-		GitHubEnabled        *bool  `json:"github_enabled"`
 		AgentGitIdentityMode string `json:"agent_git_identity_mode"`
 	}
 	if err := json.Unmarshal(ws.settings, &s); err != nil {
-		return "host"
-	}
-	if s.GitHubEnabled != nil && !*s.GitHubEnabled {
 		return "host"
 	}
 	if s.AgentGitIdentityMode == "bot" {

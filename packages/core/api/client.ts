@@ -247,6 +247,9 @@ import type {
   ListVCSConnectionsResponse,
   ConnectVCSRequest,
   ConnectVCSResponse,
+  ListRdcloudProjectsResponse,
+  ListRdcloudRepositoriesResponse,
+  ListRdcloudRepositoriesParams,
   ListLarkInstallationsResponse,
   BeginLarkInstallResponse,
   LarkInstallStatusResponse,
@@ -6412,6 +6415,33 @@ export class ApiClient {
     return this.fetch(
       `/api/workspaces/${workspaceId}/vcs/connections/${connectionId}/rotate-webhook`,
       { method: "POST" },
+    );
+  }
+
+  /** 研发云 projects visible to the deployment's capability-open account. */
+  async listRdcloudProjects(
+    workspaceId: string,
+    connectionId: string,
+    page = 1,
+  ): Promise<ListRdcloudProjectsResponse> {
+    const query = new URLSearchParams({ page: String(page) });
+    return this.fetch(
+      `/api/workspaces/${workspaceId}/vcs/connections/${connectionId}/rdcloud/projects?${query.toString()}`,
+    );
+  }
+
+  /** 研发云 repositories of one project, with the clone URL to add. */
+  async listRdcloudRepositories(
+    workspaceId: string,
+    connectionId: string,
+    params: ListRdcloudRepositoriesParams,
+  ): Promise<ListRdcloudRepositoriesResponse> {
+    const query = new URLSearchParams({ project_id: params.project_id });
+    if (params.search?.trim()) query.set("search", params.search.trim());
+    if (params.page) query.set("page", String(params.page));
+    if (params.page_size) query.set("page_size", String(params.page_size));
+    return this.fetch(
+      `/api/workspaces/${workspaceId}/vcs/connections/${connectionId}/rdcloud/repositories?${query.toString()}`,
     );
   }
 

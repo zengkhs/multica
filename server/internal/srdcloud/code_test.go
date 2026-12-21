@@ -1,0 +1,167 @@
+package srdcloud
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+)
+
+func TestListProjects(t *testing.T) {
+	var gotPath, gotQuery, gotAccount string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotAccount = r.Header.Get("account")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"0","message":"","totalDataCount":2,"pageNo":1,"data":[
+			{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫","companyName":"智慧城市事业部"},
+			{"projectId":"105800","projectName":"other","projectDisplayName":"另一个项目"}
+		]}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	page, err := c.ListProjects(context.Background(), 1, 20)
+	if err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	}
+	if gotPath != "/api/usercenterbackend/srdefadmin/v1/list-projects-by-project" {
+		t.Errorf("path = %q", gotPath)
+	}
+	if gotQuery != "pageDataCount=20&pageNum=1" {
+		t.Errorf("query = %q", gotQuery)
+	}
+	if gotAccount != "acct" {
+		t.Errorf("account header = %q", gotAccount)
+	}
+	if page.Total != 2 || page.Page != 1 || len(page.Items) != 2 {
+		t.Fatalf("page = %+v", page)
+	}
+	if page.Items[0].ID != "105799" || page.Items[0].DisplayName != "株洲智慧环卫" || page.Items[0].CompanyName != "智慧城市事业部" {
+		t.Errorf("first project = %+v", page.Items[0])
+	}
+}
+
+func TestListRepositories(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"200","data":{"dataList":[{
+			"id":477819,"repositoryDisplayName":"iotc","repositoryName":"iotc","repoFullName":"zzzhhw/iotc",
+			"projId":105799,"projDisplayName":"株洲智慧环卫","comment":"zzzhhw株洲智慧环卫",
+			"gerritClusterUrl":"https://code.srdcloud.cn/","gitType":2
+		}],"dataCount":1,"pageNum":1,"pageCount":1}}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	page, err := c.ListRepositories(context.Background(), "105799", 1, 20, "iotc")
+	if err != nil {
+		t.Fatalf("ListRepositories: %v", err)
+	}
+	if gotQuery != "pageNum=1&pageSize=20&projectId=105799&searchRepoName=iotc" {
+		t.Errorf("query = %q", gotQuery)
+	}
+	if page.Total != 1 || page.PageCount != 1 || len(page.Items) != 1 {
+		t.Fatalf("page = %+v", page)
+	}
+	repo := page.Items[0]
+	if repo.ID != 477819 || repo.FullName != "zzzhhw/iotc" || repo.Description != "zzzhhw株洲智慧环卫" {
+		t.Errorf("repo = %+v", repo)
+	}
+	if got, want := repo.CloneURL(), "https://code.srdcloud.cn/zzzhhw/iotc.git"; got != want {
+		t.Errorf("CloneURL = %q, want %q", got, want)
+	}
+	if _, err := c.ListRepositories(context.Background(), "", 1, 20, ""); err == nil {
+		t.Error("empty project id should fail")
+	}
+}
+
+func TestMRDiffStatsPagesThroughFileChanges(t *testing.T) {
+	var detailCalls, fileCalls int32
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/codebackend/codeoutward/srdcode/v2/repoDetail":
+			atomic.AddInt32(&detailCalls, 1)
+			if got := r.URL.Query().Get("repoFullName"); got != "zzzhhw/iotc" {
+				t.Errorf("repoDetail repoFullName = %q", got)
+			}
+			_, _ = io.WriteString(w, `{"code":"200","data":{"id":477819,"repoFullName":"zzzhhw/iotc","gerritClusterUrl":"https://code.srdcloud.cn/"}}`)
+		case "/api/codebackend/codeoutward/srdcode/v2/mergeRequest/fileChanges":
+			n := atomic.AddInt32(&fileCalls, 1)
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &lastBody)
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"code":"200","data":{"dataCount":3,"dataList":[
+					{"fileName":"a.go","diffType":"E","addLines":10,"delLines":2},
+					{"fileName":"b.go","diffType":"A","addLines":5,"delLines":0}
+				]}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":"200","data":{"dataCount":3,"dataList":[
+				{"fileName":"c.go","diffType":"D","addLines":0,"delLines":7}
+			]}}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	stats, err := c.MRDiffStats(context.Background(), "zzzhhw/iotc", "1895")
+	if err != nil {
+		t.Fatalf("MRDiffStats: %v", err)
+	}
+	if stats.Additions != 15 || stats.Deletions != 9 || stats.ChangedFiles != 3 {
+		t.Errorf("stats = %+v, want 15/9/3", stats)
+	}
+	if detailCalls != 1 || fileCalls != 2 {
+		t.Errorf("calls = detail:%d file:%d, want 1/2", detailCalls, fileCalls)
+	}
+	if got := lastBody["mergeId"]; got != "1895" {
+		t.Errorf("mergeId = %v, want string 1895", got)
+	}
+	if got := lastBody["repoId"]; got != float64(477819) {
+		t.Errorf("repoId = %v, want 477819", got)
+	}
+	pageCfg, _ := lastBody["pageConfig"].(map[string]any)
+	if pageCfg["pageNum"] != float64(2) || pageCfg["pageSize"] != float64(mrFileChangesPageSize) {
+		t.Errorf("pageConfig = %v", pageCfg)
+	}
+}
+
+func TestAPIErrorOnBusinessCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"code":"500","message":"boom","msg":"also boom"}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	_, err := c.ListProjects(context.Background(), 1, 10)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want *APIError", err)
+	}
+	if apiErr.Code != "500" || apiErr.Message != "boom" {
+		t.Errorf("apiErr = %+v", apiErr)
+	}
+}
+
+func TestCodeAPIsDisabledWithoutCredentials(t *testing.T) {
+	c := NewClient(Config{BaseURL: "https://example.invalid"})
+	if _, err := c.ListProjects(context.Background(), 1, 10); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("ListProjects err = %v, want ErrDisabled", err)
+	}
+	if _, err := c.MRDiffStats(context.Background(), "a/b", "1"); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("MRDiffStats err = %v, want ErrDisabled", err)
+	}
+}

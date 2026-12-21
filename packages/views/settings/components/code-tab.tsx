@@ -178,6 +178,10 @@ export function CodeTab() {
 
   const featureDisabled = (key: GitHubSettingsKey) =>
     !canManageGitHub || !flags.enabled || savingKey === key;
+  // The PR sidebar and auto-link switches are workspace-level and span every
+  // Git provider (same rule as the merge-status row), so pausing GitHub does
+  // not lock them — a manager can still change them.
+  const prSettingDisabled = (key: GitHubSettingsKey) => !isManager || savingKey === key;
 
   return (
     <SettingsTab title={t(($) => $.page.tabs.code)} scope="workspace">
@@ -402,7 +406,7 @@ export function CodeTab() {
           >
             <Switch
               checked={flags.prSidebar}
-              disabled={featureDisabled("github_pr_sidebar_enabled")}
+              disabled={prSettingDisabled("github_pr_sidebar_enabled")}
               onCheckedChange={(v) => persistSetting("github_pr_sidebar_enabled", v)}
               aria-label={t(($) => $.github.feature_pr_sidebar_label)}
             />
@@ -416,7 +420,7 @@ export function CodeTab() {
           >
             <Switch
               checked={flags.autoLinkPRs}
-              disabled={featureDisabled("github_auto_link_prs_enabled")}
+              disabled={prSettingDisabled("github_auto_link_prs_enabled")}
               onCheckedChange={(v) => persistSetting("github_auto_link_prs_enabled", v)}
               aria-label={t(($) => $.github.feature_auto_link_label)}
             />

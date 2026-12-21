@@ -46,6 +46,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/seatcapacity"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/srdcloud"
 	"github.com/multica-ai/multica/server/internal/storage"
 	"github.com/multica-ai/multica/server/internal/themestore"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -475,6 +476,11 @@ type Handler struct {
 	// error rather than silently storing plaintext. Wired in
 	// cmd/server/router.go after New.
 	VCSSecretBox *secretbox.Box
+	// SrdcloudAPI is the signed capability-open client for 研发云 lookups
+	// (repository browsing, merge request diff stats). Nil falls back to
+	// srdcloud.FromEnv() (SRDCLOUD_ACCOUNT / SRDCLOUD_SECRET / SRDCLOUD_BASE_URL);
+	// tests override it.
+	SrdcloudAPI *srdcloud.Client
 	// RdcloudSecretBox seals the srdcloud SSO provider tokens stored in
 	// rdcloud_identity at rest. Nil when MULTICA_RDCLOUD_SECRET_KEY is unset;
 	// login then skips token persistence rather than storing plaintext.

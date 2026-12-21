@@ -86,12 +86,12 @@ INSERT INTO vcs_pull_request (
     workspace_id, connection_id, provider, repo_owner, repo_name, pr_number,
     title, state, html_url, branch, author_login, author_avatar_url,
     merged_at, closed_at, pr_created_at, pr_updated_at,
-    additions, deletions, changed_files, head_sha
+    additions, deletions, changed_files, head_sha, mergeable_state
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
     $7, $8, $9, sqlc.narg('branch'), sqlc.narg('author_login'), sqlc.narg('author_avatar_url'),
     sqlc.narg('merged_at'), sqlc.narg('closed_at'), $10, $11,
-    $12, $13, $14, $15
+    $12, $13, $14, $15, sqlc.arg('mergeable_state')
 )
 ON CONFLICT (connection_id, repo_owner, repo_name, pr_number) DO UPDATE SET
     workspace_id      = CASE WHEN EXCLUDED.pr_updated_at >= vcs_pull_request.pr_updated_at THEN EXCLUDED.workspace_id      ELSE vcs_pull_request.workspace_id      END,
@@ -127,6 +127,15 @@ ON CONFLICT (connection_id, repo_owner, repo_name, pr_number) DO UPDATE SET
         ELSE EXCLUDED.changed_files
     END,
     head_sha          = CASE WHEN EXCLUDED.pr_updated_at >= vcs_pull_request.pr_updated_at THEN EXCLUDED.head_sha          ELSE vcs_pull_request.head_sha          END,
+    -- Mergeability: an explicit verdict always wins (for a newer or equal
+    -- event); an empty one keeps the stored verdict on the same head, and
+    -- clears it when the head moved (the old verdict no longer describes it).
+    mergeable_state   = CASE
+        WHEN EXCLUDED.pr_updated_at < vcs_pull_request.pr_updated_at THEN vcs_pull_request.mergeable_state
+        WHEN EXCLUDED.mergeable_state <> '' THEN EXCLUDED.mergeable_state
+        WHEN EXCLUDED.head_sha <> vcs_pull_request.head_sha THEN ''
+        ELSE vcs_pull_request.mergeable_state
+    END,
     updated_at        = now()
 RETURNING *;
 

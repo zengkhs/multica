@@ -578,3 +578,58 @@ func TestCheckoutManagedBotCredentialHelperPathWithSpaces(t *testing.T) {
 		t.Fatalf("expected bot token from credential helper, got:\n%s", string(out))
 	}
 }
+
+// The managed credential helper is installed under the remote's own origin so
+// 研发云 (and other self-hosted VCS hosts) pushes use the workspace connection
+// credential without disturbing the github.com scope.
+func TestCheckoutManagedBotCredentialScopeForVCSHost(t *testing.T) {
+	identityTestEnvironment(t)
+	f := newExistingCheckoutFixture(t, false)
+	credSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("username=oauth2\npassword=rd_git_token\n"))
+	}))
+	defer credSrv.Close()
+
+	wt, err := f.cache.CreateWorktree(WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             f.source,
+		WorkDir:             t.TempDir(),
+		AgentName:           "Emacs",
+		TaskID:              firstTaskID,
+		CoAuthoredByEnabled: true,
+		GitIdentity: &GitIdentityConfig{
+			AuthorName:          "Emacs (Multica)",
+			AuthorEmail:         "multica-agent@multica.ai",
+			CommitterName:       "multica-agent",
+			CommitterEmail:      "multica-agent@multica.ai",
+			DisableSigning:      true,
+			SourceRepoURL:       "https://code.srdcloud.cn/acme/demo",
+			RemoteHTTPSURL:      "https://code.srdcloud.cn/acme/demo.git",
+			CredentialHelperURL: credSrv.URL,
+			CredentialScope:     "https://code.srdcloud.cn",
+			CoAuthorTrailer:     CoAuthorTrailerNone,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	if got := gitIdentityCommand(t, "-C", wt.Path, "config", "--get", "remote.origin.pushurl"); got != "https://code.srdcloud.cn/acme/demo.git" {
+		t.Fatalf("pushurl = %q", got)
+	}
+
+	fill := func(host, path string) string {
+		t.Helper()
+		cmd := exec.Command("git", "-C", wt.Path, "credential", "fill")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "MULTICA_TOKEN=mat_vcs_scope")
+		cmd.Stdin = strings.NewReader("protocol=https\nhost=" + host + "\npath=" + path + "\n\n")
+		out, _ := cmd.CombinedOutput()
+		return string(out)
+	}
+	if out := fill("code.srdcloud.cn", "acme/demo.git"); !strings.Contains(out, "username=oauth2\npassword=rd_git_token") {
+		t.Fatalf("expected VCS credential for the scoped host, got:\n%s", out)
+	}
+	if out := fill("github.com", "acme/demo.git"); strings.Contains(out, "password=") {
+		t.Fatalf("expected no credential for an unscoped host, got:\n%s", out)
+	}
+}

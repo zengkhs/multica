@@ -1648,7 +1648,7 @@ func (h *Handler) resolvePRLinkPolicy(ctx context.Context, insts []db.GithubInst
 		}
 		// A settings blob we cannot parse is not evidence either way, so it
 		// fails closed.
-		autoLink, err := autoLinkPRsEnabledForWorkspace(ws)
+		autoLink, err := prAutoLinkEnabledForWorkspace(ws)
 		if err != nil {
 			return indeterminate("github: cannot read workspace auto-link setting, leaving links unchanged for this delivery",
 				"err", err, "workspace_id", uuidToString(inst.WorkspaceID))
@@ -1888,7 +1888,7 @@ func (h *Handler) mirrorPullRequestForWorkspace(ctx context.Context, wsID pgtype
 	if err == nil && githubFeaturesEnabled(ws) && !linkPolicy.indeterminate {
 		touched := map[pgtype.UUID]struct{}{}
 		idents := prClaimedIdentifiers(p.PullRequest.Title, p.PullRequest.Body, p.PullRequest.Head.Ref)
-		if autoLink, _ := autoLinkPRsEnabledForWorkspace(ws); autoLink {
+		if autoLink, _ := prAutoLinkEnabledForWorkspace(ws); autoLink {
 			linkedIssueIDs, touched = h.reconcileAutoLinks(ctx, ws, pr.ID, state, prAutoLinkInput{
 				idents:    idents,
 				permits:   func(id string) bool { return linkPolicy.permits(id, workspaceID) },
@@ -2139,29 +2139,29 @@ func prClaimedIdentifiers(title, body, branch string) []string {
 	return idents
 }
 
-// autoLinkPRsEnabledForWorkspace reports whether the workspace allows the
-// GitHub webhook to create issue ↔ PR link rows. Defaults to true so that
-// workspaces predating RFC MUL-2414 keep the historical "auto-link on"
-// behavior, and short-circuits to false whenever the master GitHub switch
-// is explicitly off — mirroring the precedence used on the client side.
+// prAutoLinkEnabledForWorkspace reports whether the workspace allows a PR
+// webhook — GitHub or a Git host connection alike — to create issue ↔ PR link
+// rows. Defaults to true so that workspaces predating RFC MUL-2414 keep the
+// historical "auto-link on" behavior.
+//
+// Not gated by the GitHub master switch (`github_enabled`): auto-linking is a
+// workspace-level PR capability, shared by every provider. The GitHub master
+// switch only gates the GitHub integration itself (see githubFeaturesEnabled),
+// so pausing GitHub leaves a self-hosted Git host linking as configured.
 //
 // An unparseable settings blob is surfaced as an error instead of being folded
 // into the permissive default. Callers deciding whether to write a link row
 // keep taking the default, but the cross-workspace scan has to tell "auto-link
 // is on" apart from "we could not find out" — see prLinkPolicy.
-func autoLinkPRsEnabledForWorkspace(ws db.Workspace) (bool, error) {
+func prAutoLinkEnabledForWorkspace(ws db.Workspace) (bool, error) {
 	if len(ws.Settings) == 0 {
 		return true, nil
 	}
 	var s struct {
-		GitHubEnabled            *bool `json:"github_enabled"`
 		GitHubAutoLinkPRsEnabled *bool `json:"github_auto_link_prs_enabled"`
 	}
 	if err := json.Unmarshal(ws.Settings, &s); err != nil {
 		return true, err
-	}
-	if s.GitHubEnabled != nil && !*s.GitHubEnabled {
-		return false, nil
 	}
 	if s.GitHubAutoLinkPRsEnabled == nil {
 		return true, nil

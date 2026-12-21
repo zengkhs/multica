@@ -206,15 +206,21 @@ describe("CodeTab — GitHub", () => {
     });
   });
 
-  it("disables the PR switches while GitHub is paused", () => {
+  it("keeps the PR switches editable while GitHub is paused, locking only GitHub-only ones", () => {
     connect();
     workspaceRef.current.settings = { github_enabled: false };
     render(<CodeTab />, { wrapper: Wrapper });
 
     expect(screen.getByText("Paused")).toBeInTheDocument();
-    for (const name of ["Pull Request sidebar", "Auto-link issues and PRs", "Co-authored-by trailer"]) {
-      expect(screen.getByRole("switch", { name })).toHaveAttribute("aria-disabled", "true");
+    // PR sidebar and auto-link span every Git provider, so pausing GitHub
+    // must not lock them.
+    for (const name of ["Pull Request sidebar", "Auto-link issues and PRs"]) {
+      expect(screen.getByRole("switch", { name })).not.toHaveAttribute("aria-disabled", "true");
     }
+    expect(screen.getByRole("switch", { name: "Co-authored-by trailer" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   // A pause outlives a disconnect. Resuming must not need an App, or an

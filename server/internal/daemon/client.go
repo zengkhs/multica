@@ -1468,6 +1468,37 @@ func (c *Client) IssueGitHubReposToken(ctx context.Context, workspaceID string, 
 	return &resp, nil
 }
 
+// VCSRepoTokenResponse mirrors POST /api/daemon/workspaces/{workspaceId}/vcs/repo-token.
+// It carries the workspace VCS connection credential for one repository when
+// the workspace runs Managed Bot Git identity.
+type VCSRepoTokenResponse struct {
+	Managed  bool   `json:"managed"`
+	Provider string `json:"provider,omitempty"`
+	Token    string `json:"token,omitempty"`
+	Username string `json:"username,omitempty"`
+	BotLogin string `json:"bot_login,omitempty"`
+	BotEmail string `json:"bot_email,omitempty"`
+	Owner    string `json:"owner,omitempty"`
+	Repo     string `json:"repo,omitempty"`
+	CloneURL string `json:"clone_url,omitempty"`
+}
+
+// IssueVCSRepoToken resolves the workspace's VCS connection credential for a
+// non-GitHub repository in Managed Bot mode. Older servers that predate the
+// endpoint return 404/405, which degrades cleanly to Managed=false.
+func (c *Client) IssueVCSRepoToken(ctx context.Context, workspaceID, repoURL string) (*VCSRepoTokenResponse, error) {
+	var resp VCSRepoTokenResponse
+	err := c.postJSON(ctx, fmt.Sprintf("/api/daemon/workspaces/%s/vcs/repo-token", workspaceID), map[string]any{"repo_url": repoURL}, &resp)
+	if err != nil {
+		var reqErr *requestError
+		if errors.As(err, &reqErr) && (reqErr.StatusCode == http.StatusNotFound || reqErr.StatusCode == http.StatusMethodNotAllowed) {
+			return &VCSRepoTokenResponse{Managed: false}, nil
+		}
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // RuntimeProfile mirrors the server's workspace custom runtime profile
 // (MUL-3284). runtime_type selects the compatibility target, while
 // protocol_family identifies its execution backend. command_name is the executable

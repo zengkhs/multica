@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 )
@@ -21,6 +22,7 @@ type prConditionTx struct {
 	pgx.Tx
 	issue     pgtype.UUID
 	prs       [][]any
+	vcsPRs    [][]any
 	workspace pgtype.UUID
 	hasVCS    bool
 	vcsErr    error
@@ -39,7 +41,7 @@ func (tx *prConditionTx) Query(_ context.Context, sql string, args ...any) (pgx.
 	// pull requests; the VCS aggregation finds nothing to add. The VCS path
 	// itself is covered against PostgreSQL by the condition test suite.
 	if strings.Contains(sql, "FROM vcs_pull_request") {
-		return &sliceRows{}, nil
+		return &sliceRows{rows: tx.vcsPRs}, nil
 	}
 	if !strings.Contains(sql, "WHERE ipr.issue_id=$1") || len(args) != 1 || args[0] != tx.issue {
 		return nil, fmt.Errorf("unexpected PR scope: %s %v", sql, args)
@@ -237,6 +239,50 @@ func TestWakeupConditionPRConflictsAcrossRecompute(t *testing.T) {
 			met, fingerprint, _, err := s.evaluateCondition(ctx, tx, q, w)
 			if err != nil || met != step.wantMet || (met && fingerprint != step.wantState) {
 				t.Fatalf("met=%t fingerprint=%q err=%v; want met=%t fingerprint=%q", met, fingerprint, err, step.wantMet, step.wantState)
+			}
+		})
+	}
+}
+
+// 研发云 pull requests store a mergeability verdict, so a conflicts rule can
+// fire on them; Forgejo/Gitea/GitLab rows never carry one, and a rule linked
+// only to those keeps reporting the unsupported diagnostic.
+func TestWakeupConditionPRVCSConflicts(t *testing.T) {
+	ctx := context.Background()
+	s := &IssueWakeupService{Tasks: &TaskService{PRSnapshotsEnabled: true}}
+	for _, tc := range []struct {
+		name, provider, state, head, mergeable string
+		wantErr                                error
+		wantMet                                bool
+	}{
+		{"conflicting 研发云 PR", "rdcloud", "open", "abc123", "conflicting", nil, true},
+		{"draft conflicting", "rdcloud", "draft", "abc123", "conflicting", nil, true},
+		{"mergeable", "rdcloud", "open", "abc123", "mergeable", nil, false},
+		{"verdict not reported yet", "rdcloud", "open", "abc123", "", nil, false},
+		{"conflicting but closed", "rdcloud", "closed", "abc123", "conflicting", nil, false},
+		{"conflicting but merged", "rdcloud", "merged", "abc123", "conflicting", nil, false},
+		{"provider without mergeability", "gitlab", "open", "abc123", "", errPRConflictsUnsupported, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := dbid.NewV7()
+			w := db.IssueWakeup{IssueID: dbid.NewV7(), WorkspaceID: dbid.NewV7(), Condition: condition(t, map[string]any{"type": "pull_request", "event": "conflicts"})}
+			tx := &prConditionTx{issue: w.IssueID, workspace: w.WorkspaceID, vcsPRs: [][]any{{
+				id, int32(7), tc.provider, tc.state, tc.head, tc.mergeable, int64(0), int64(0), int64(0),
+			}}}
+			met, fingerprint, observed, err := s.evaluateCondition(ctx, tx, db.New(tx), w)
+			if met != tc.wantMet || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("met=%t err=%v; want met=%t err=%v", met, err, tc.wantMet, tc.wantErr)
+			}
+			if !tc.wantMet {
+				return
+			}
+			wantFP := fmt.Sprintf("pr:vcs:%s@%s:conflicting", util.UUIDToString(id), tc.head)
+			if fingerprint != wantFP {
+				t.Fatalf("fingerprint=%q; want %q", fingerprint, wantFP)
+			}
+			prs := observed["pull_requests"].([]map[string]any)
+			if len(prs) != 1 || prs[0]["provider"] != tc.provider || prs[0]["mergeable"] != "conflicting" {
+				t.Fatalf("observed=%v", observed)
 			}
 		})
 	}
