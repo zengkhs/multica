@@ -98,3 +98,37 @@ export interface ListRdcloudRepositoriesParams {
   page?: number;
   page_size?: number;
 }
+
+/** Input for opening a 研发云 merge request on behalf of the signed-in user. */
+export interface CreateRdcloudMergeRequestInput {
+  repo_id?: number;
+  repo_full_name?: string;
+  source_branch: string;
+  target_branch: string;
+  title: string;
+  description?: string;
+  review_type?: number;
+  squash?: boolean;
+  delete_source?: boolean;
+}
+
+export interface CreateRdcloudMergeRequestResponse {
+  merge_id: number;
+}
+
+/** Input for a global or inline comment on a 研发云 merge request. */
+export interface AddRdcloudCommentInput {
+  repo_full_name: string;
+  branch_name: string;
+  comment: string;
+  robot?: boolean;
+  robot_name?: string;
+  file_path?: string;
+  commit_id?: string;
+  start_line?: number;
+  end_line?: number;
+}
+
+export interface AddRdcloudCommentResponse {
+  comment_id: number;
+}

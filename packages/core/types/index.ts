@@ -302,6 +302,10 @@ export type {
   RdcloudRepository,
   ListRdcloudRepositoriesResponse,
   ListRdcloudRepositoriesParams,
+  CreateRdcloudMergeRequestInput,
+  CreateRdcloudMergeRequestResponse,
+  AddRdcloudCommentInput,
+  AddRdcloudCommentResponse,
 } from "./vcs";
 export type {
   LarkInstallation,

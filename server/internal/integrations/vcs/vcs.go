@@ -168,6 +168,12 @@ type CloudEvent struct {
 	Type   string
 	Time   string
 
+	// Cursor and PreviousEventTypes are 研发云-specific CloudEvent extensions
+	// (wire names "cursor" / "previouseventtypes"). Kept for traceability and
+	// future dedupe strategies; empty for providers that do not send them.
+	Cursor             string
+	PreviousEventTypes string
+
 	PullRequest *PullRequestEvent
 	CIStatus    *CIStatusEvent
 }

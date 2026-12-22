@@ -159,11 +159,11 @@ func (rdcloudProvider) ParseCIStatus(body []byte) (CIStatusEvent, error) {
 		updatedAt = d.ObjectAttributes.CreatedAt
 	}
 	return CIStatusEvent{
-		SHA:         d.ObjectAttributes.SHA,
-		Context:     "rdcloud/pipeline",
-		State:       normalizeGitLabPipelineState(d.ObjectAttributes.Status),
-		TargetURL:   d.ObjectAttributes.URL,
-		UpdatedAt:   normalizeGitLabTime(updatedAt),
+		SHA:       d.ObjectAttributes.SHA,
+		Context:   "rdcloud/pipeline",
+		State:     normalizeGitLabPipelineState(d.ObjectAttributes.Status),
+		TargetURL: d.ObjectAttributes.URL,
+		UpdatedAt: normalizeGitLabTime(updatedAt),
 	}, nil
 }
 
@@ -301,6 +301,10 @@ type rdcloudCloudEvent struct {
 	Type        string          `json:"type"`
 	Time        string          `json:"time"`
 	Data        json.RawMessage `json:"data"`
+	// Wire names verified against the vendor's cloud-event-sink SDK
+	// (GenericSrdCloudEventMessage, fastjson2 @JSONField / Jackson @JsonProperty).
+	Cursor             string `json:"cursor"`
+	PreviousEventTypes string `json:"previouseventtypes"`
 }
 
 // ParseCloudEventBatch decodes one message-center push. The body must be a
@@ -318,7 +322,10 @@ func (rdcloudProvider) ParseCloudEventBatch(body []byte) ([]CloudEvent, error) {
 	}
 	out := make([]CloudEvent, 0, len(envelopes))
 	for _, env := range envelopes {
-		ev := CloudEvent{ID: env.ID, Source: env.Source, Type: env.Type, Time: env.Time}
+		ev := CloudEvent{
+			ID: env.ID, Source: env.Source, Type: env.Type, Time: env.Time,
+			Cursor: env.Cursor, PreviousEventTypes: env.PreviousEventTypes,
+		}
 		switch rdcloudEventKind(env.Type, env.Data) {
 		case EventPullRequest:
 			if pr, ok := parseRdcloudMREvent(env.Data, env.Time); ok {
@@ -446,51 +453,51 @@ func parseRdcloudMREvent(data json.RawMessage, eventTime string) (PullRequestEve
 // capability-open MergeRequest shape). Alternative field names cover the
 // snake_case / camelCase spellings different subscriptions emit.
 type rdcloudMRData struct {
-	ID                int32           `json:"id"`
-	MergeID           int32           `json:"mergeId"`
-	IID               int32           `json:"iid"`
-	Number            int32           `json:"number"`
-	RepoFullName      string          `json:"repoFullName"`
-	RepoOwner         string          `json:"repoOwner"`
-	RepoName          string          `json:"repoName"`
-	ProjectPath       string          `json:"path_with_namespace"`
-	Title             string          `json:"title"`
-	Description       string          `json:"description"`
-	Body              string          `json:"body"`
-	ResourceBranch    string          `json:"resourceBranchName"`
-	SourceBranch      string          `json:"sourceBranch"`
-	SourceBranchSnake string          `json:"source_branch"`
-	TargetBranch      string          `json:"targetBranchName"`
-	TargetBranchAlt   string          `json:"targetBranch"`
-	TargetBranchSnake string          `json:"target_branch"`
-	ResourceCommitID  string          `json:"resourceCommitId"`
-	SourceCommitID    string          `json:"sourceCommitId"`
-	SourceCommitSnake string          `json:"source_commit_id"`
-	HeadSHA           string          `json:"headSha"`
+	ID                int32  `json:"id"`
+	MergeID           int32  `json:"mergeId"`
+	IID               int32  `json:"iid"`
+	Number            int32  `json:"number"`
+	RepoFullName      string `json:"repoFullName"`
+	RepoOwner         string `json:"repoOwner"`
+	RepoName          string `json:"repoName"`
+	ProjectPath       string `json:"path_with_namespace"`
+	Title             string `json:"title"`
+	Description       string `json:"description"`
+	Body              string `json:"body"`
+	ResourceBranch    string `json:"resourceBranchName"`
+	SourceBranch      string `json:"sourceBranch"`
+	SourceBranchSnake string `json:"source_branch"`
+	TargetBranch      string `json:"targetBranchName"`
+	TargetBranchAlt   string `json:"targetBranch"`
+	TargetBranchSnake string `json:"target_branch"`
+	ResourceCommitID  string `json:"resourceCommitId"`
+	SourceCommitID    string `json:"sourceCommitId"`
+	SourceCommitSnake string `json:"source_commit_id"`
+	HeadSHA           string `json:"headSha"`
 	LastCommit        struct {
 		ID string `json:"id"`
 	} `json:"last_commit"`
-	Status            json.RawMessage `json:"mergeRequestStatus"`
-	StatusAlt         json.RawMessage `json:"status"`
-	Result            json.RawMessage `json:"mergeRequestResult"`
-	ResultAlt         json.RawMessage `json:"result"`
-	State             string          `json:"state"`
-	Action            string          `json:"action"`
-	Draft             bool            `json:"draft"`
-	CreateUserName    string          `json:"createUserName"`
-	AuthorName        string          `json:"authorName"`
-	CreateTime        string          `json:"createTime"`
-	UpdateTime        string          `json:"updateTime"`
-	CreatedAt         string          `json:"created_at"`
-	UpdatedAt         string          `json:"updated_at"`
-	URL               string          `json:"url"`
-	HTMLURL           string          `json:"htmlUrl"`
-	WebURL            string          `json:"webUrl"`
-	MergeStatus       string          `json:"mergeStatus"`
-	DetailedStatus    string          `json:"detailedMergeStatus"`
-	HasConflicts      *bool           `json:"hasConflicts"`
-	Conflict          *bool           `json:"conflict"`
-	User              struct {
+	Status         json.RawMessage `json:"mergeRequestStatus"`
+	StatusAlt      json.RawMessage `json:"status"`
+	Result         json.RawMessage `json:"mergeRequestResult"`
+	ResultAlt      json.RawMessage `json:"result"`
+	State          string          `json:"state"`
+	Action         string          `json:"action"`
+	Draft          bool            `json:"draft"`
+	CreateUserName string          `json:"createUserName"`
+	AuthorName     string          `json:"authorName"`
+	CreateTime     string          `json:"createTime"`
+	UpdateTime     string          `json:"updateTime"`
+	CreatedAt      string          `json:"created_at"`
+	UpdatedAt      string          `json:"updated_at"`
+	URL            string          `json:"url"`
+	HTMLURL        string          `json:"htmlUrl"`
+	WebURL         string          `json:"webUrl"`
+	MergeStatus    string          `json:"mergeStatus"`
+	DetailedStatus string          `json:"detailedMergeStatus"`
+	HasConflicts   *bool           `json:"hasConflicts"`
+	Conflict       *bool           `json:"conflict"`
+	User           struct {
 		Username string `json:"username"`
 	} `json:"user"`
 }
@@ -550,20 +557,20 @@ func parseRdcloudMRCandidate(raw json.RawMessage, eventTime string) (PullRequest
 		updatedAt = normalizeRdcloudTime(eventTime)
 	}
 	ev := PullRequestEvent{
-		Action:          action,
-		RepoOwner:       owner,
-		RepoName:        name,
-		Number:          number,
-		Title:           d.Title,
-		Body:            rdcloudFirstNonEmpty(d.Description, d.Body),
-		State:           state,
-		HTMLURL:         rdcloudFirstNonEmpty(d.URL, d.HTMLURL, d.WebURL),
-		Branch:          rdcloudFirstNonEmpty(d.ResourceBranch, d.SourceBranch, d.SourceBranchSnake),
-		HeadSHA:         rdcloudFirstNonEmpty(d.ResourceCommitID, d.SourceCommitID, d.SourceCommitSnake, d.HeadSHA, d.LastCommit.ID),
-		AuthorLogin:     rdcloudFirstNonEmpty(d.CreateUserName, d.AuthorName, d.User.Username),
-		MergeableState:  rdcloudMergeableFromStatus(status, d.MergeStatus, d.DetailedStatus, d.HasConflicts, d.Conflict),
-		CreatedAt:       normalizeRdcloudTime(rdcloudFirstNonEmpty(d.CreateTime, d.CreatedAt)),
-		UpdatedAt:       updatedAt,
+		Action:         action,
+		RepoOwner:      owner,
+		RepoName:       name,
+		Number:         number,
+		Title:          d.Title,
+		Body:           rdcloudFirstNonEmpty(d.Description, d.Body),
+		State:          state,
+		HTMLURL:        rdcloudFirstNonEmpty(d.URL, d.HTMLURL, d.WebURL),
+		Branch:         rdcloudFirstNonEmpty(d.ResourceBranch, d.SourceBranch, d.SourceBranchSnake),
+		HeadSHA:        rdcloudFirstNonEmpty(d.ResourceCommitID, d.SourceCommitID, d.SourceCommitSnake, d.HeadSHA, d.LastCommit.ID),
+		AuthorLogin:    rdcloudFirstNonEmpty(d.CreateUserName, d.AuthorName, d.User.Username),
+		MergeableState: rdcloudMergeableFromStatus(status, d.MergeStatus, d.DetailedStatus, d.HasConflicts, d.Conflict),
+		CreatedAt:      normalizeRdcloudTime(rdcloudFirstNonEmpty(d.CreateTime, d.CreatedAt)),
+		UpdatedAt:      updatedAt,
 	}
 	if state == "merged" {
 		ev.MergedAt = updatedAt
@@ -700,11 +707,11 @@ func parseRdcloudCIEvent(data json.RawMessage, eventTime string) (CIStatusEvent,
 			updatedAt = normalizeRdcloudTime(eventTime)
 		}
 		return CIStatusEvent{
-			SHA:         sha,
-			Context:     ctx,
-			State:       rdcloudCIState(rawState),
-			TargetURL:   rdcloudFirstNonEmpty(d.TargetURL, d.URL, d.WebURL),
-			UpdatedAt:   updatedAt,
+			SHA:       sha,
+			Context:   ctx,
+			State:     rdcloudCIState(rawState),
+			TargetURL: rdcloudFirstNonEmpty(d.TargetURL, d.URL, d.WebURL),
+			UpdatedAt: updatedAt,
 		}, true
 	}
 	return CIStatusEvent{}, false

@@ -256,3 +256,29 @@ func TestRdcloudParseCloudEventBatchSkipsPoisonEvent(t *testing.T) {
 		t.Errorf("valid event lost: %+v", events[1])
 	}
 }
+
+// TestRdcloudParseCloudEventBatchVendorExtensions verifies the envelope fields
+// defined by the vendor's cloud-event-sink SDK (GenericSrdCloudEventMessage):
+// specversion is lowercase on the wire, plus the private cursor and
+// previouseventtypes extensions.
+func TestRdcloudParseCloudEventBatchVendorExtensions(t *testing.T) {
+	body := []byte(`[{
+		"specversion":"1.0","id":"ext-1","source":"code","type":"code.notify.other",
+		"time":"2026-12-15T14:14:00+08:00","subject":"subj",
+		"previouseventtypes":"code.notify.mr-updated","cursor":"cur-42",
+		"data":{"kafkaKey":"k","op":"c","sourceTable":"code_merge_request","after":{"id":1}}
+	}]`)
+	events, err := (rdcloudProvider{}).ParseCloudEventBatch(body)
+	if err != nil {
+		t.Fatalf("ParseCloudEventBatch: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+	if events[0].Cursor != "cur-42" || events[0].PreviousEventTypes != "code.notify.mr-updated" {
+		t.Errorf("extensions = %+v", events[0])
+	}
+	if events[0].ID != "ext-1" || events[0].Source != "code" || events[0].Time == "" {
+		t.Errorf("core fields = %+v", events[0])
+	}
+}

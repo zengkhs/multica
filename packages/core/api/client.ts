@@ -250,6 +250,10 @@ import type {
   ListRdcloudProjectsResponse,
   ListRdcloudRepositoriesResponse,
   ListRdcloudRepositoriesParams,
+  CreateRdcloudMergeRequestInput,
+  CreateRdcloudMergeRequestResponse,
+  AddRdcloudCommentInput,
+  AddRdcloudCommentResponse,
   ListLarkInstallationsResponse,
   BeginLarkInstallResponse,
   LarkInstallStatusResponse,
@@ -6442,6 +6446,32 @@ export class ApiClient {
     if (params.page_size) query.set("page_size", String(params.page_size));
     return this.fetch(
       `/api/workspaces/${workspaceId}/vcs/connections/${connectionId}/rdcloud/repositories?${query.toString()}`,
+    );
+  }
+
+  /**
+   * Open a 研发云 merge request. Signed by the capability-open account but
+   * attributed to the signed-in user's 研发云 business id on the server.
+   */
+  async createRdcloudMergeRequest(
+    workspaceId: string,
+    input: CreateRdcloudMergeRequestInput,
+  ): Promise<CreateRdcloudMergeRequestResponse> {
+    return this.fetch(`/api/workspaces/${workspaceId}/vcs/rdcloud/merge-requests`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  /** Post a global or inline comment on a 研发云 merge request. */
+  async addRdcloudMergeRequestComment(
+    workspaceId: string,
+    mergeId: number,
+    input: AddRdcloudCommentInput,
+  ): Promise<AddRdcloudCommentResponse> {
+    return this.fetch(
+      `/api/workspaces/${workspaceId}/vcs/rdcloud/merge-requests/${mergeId}/comments`,
+      { method: "POST", body: JSON.stringify(input) },
     );
   }
 

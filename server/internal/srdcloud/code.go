@@ -413,3 +413,236 @@ func (c *Client) MRDiffStats(ctx context.Context, repoFullName, mergeID string) 
 	}
 	return stats, nil
 }
+
+// ── Write operations ───────────────────────────────────────────────────────
+
+// Branch is one branch returned by the capability-open branch listing.
+type Branch struct {
+	BranchID int64  `json:"branchId"`
+	Name     string `json:"name"`
+	Head     bool   `json:"head"`
+	Personal bool   `json:"personal"`
+}
+
+// ListBranches returns the branches of a repository whose names contain the
+// given search term. An empty term lists all branches the signed-in account
+// can see. Used to resolve a branch name to the numeric id the write APIs
+// require (repoId / targetBranchId).
+func (c *Client) ListBranches(ctx context.Context, repoID int64, search string, page, pageSize int) ([]Branch, int, error) {
+	q := url.Values{}
+	q.Set("repoId", strconv.FormatInt(repoID, 10))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 || pageSize > 200 {
+		pageSize = 100
+	}
+	q.Set("pageNum", strconv.Itoa(page))
+	q.Set("pageSize", strconv.Itoa(pageSize))
+	if search != "" {
+		q.Set("searchBranchName", search)
+	}
+	var data struct {
+		DataList  []Branch `json:"dataList"`
+		PageCount int      `json:"pageCount"`
+	}
+	if _, err := c.callAPI(ctx, http.MethodGet, "/api/codebackend/codeoutward/srdcode/v2/searchAuthBranchList", q, nil, &data); err != nil {
+		return nil, 0, err
+	}
+	return data.DataList, data.PageCount, nil
+}
+
+// ResolveBranchID finds one branch by exact name within a repository.
+func (c *Client) ResolveBranchID(ctx context.Context, repoID int64, name string) (int64, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, fmt.Errorf("srdcloud api: empty branch name")
+	}
+	for page := 1; page <= 20; page++ {
+		branches, pageCount, err := c.ListBranches(ctx, repoID, name, page, 100)
+		if err != nil {
+			return 0, err
+		}
+		for _, b := range branches {
+			if b.Name == name && b.BranchID > 0 {
+				return b.BranchID, nil
+			}
+		}
+		if len(branches) == 0 || page >= pageCount {
+			break
+		}
+	}
+	return 0, fmt.Errorf("srdcloud api: branch %q not found in repository %d", name, repoID)
+}
+
+// CreateMergeRequestInput carries the fields needed to open a merge request.
+// UserID is the 研发云 business-account id of the acting user, taken from the
+// authenticated session; the capability-open account signs the request.
+type CreateMergeRequestInput struct {
+	RepoID         int64
+	TargetBranchID int64
+	Title          string
+	Description    string
+	SourceBranchID int64  // resourceType=0
+	SourceCommitID string // resourceType=1
+	SourceTag      string // resourceType=2
+	ResourceType   int
+	ReviewType     int
+	Squash         bool
+	DeleteSource   bool
+	UserID         int64
+}
+
+// CreateMergeRequest opens a merge request and returns its numeric id.
+func (c *Client) CreateMergeRequest(ctx context.Context, in CreateMergeRequestInput) (int64, error) {
+	if in.RepoID <= 0 || in.TargetBranchID <= 0 || strings.TrimSpace(in.Title) == "" || in.UserID <= 0 {
+		return 0, fmt.Errorf("srdcloud api: incomplete create-merge-request input")
+	}
+	if in.ResourceType != 0 && in.ResourceType != 1 && in.ResourceType != 2 {
+		in.ResourceType = 0
+	}
+	body := map[string]any{
+		"repoId":            in.RepoID,
+		"targetBranchId":    in.TargetBranchID,
+		"title":             in.Title,
+		"isDeleteSrcBranch": in.DeleteSource,
+		"reviewType":        in.ReviewType,
+		"resourceType":      in.ResourceType,
+		"squash":            in.Squash,
+		"userId":            in.UserID,
+	}
+	switch in.ResourceType {
+	case 0:
+		if in.SourceBranchID <= 0 {
+			return 0, fmt.Errorf("srdcloud api: source branch id required")
+		}
+		body["resourceBranchId"] = in.SourceBranchID
+	case 1:
+		body["resourceCommitId"] = in.SourceCommitID
+	case 2:
+		body["resourceTag"] = in.SourceTag
+	}
+	if in.Description != "" {
+		body["description"] = in.Description
+	}
+	var data struct {
+		MergeID int64  `json:"mergeId"`
+		ID      int64  `json:"id"`
+		Code    string `json:"code"`
+	}
+	if _, err := c.callAPI(ctx, http.MethodPost, "/api/codebackend/codeoutward/srdcode/v2/addCodeMerge", nil, body, &data); err != nil {
+		return 0, err
+	}
+	if data.MergeID > 0 {
+		return data.MergeID, nil
+	}
+	return data.ID, nil
+}
+
+// AddGlobalCommentInput posts a merge-request-level comment. Setting Robot to
+// true marks it as a robot comment (研发云 renders it with the RobotName label)
+// while UserID still attributes the action to the authenticated user.
+type AddGlobalCommentInput struct {
+	MergeID      int64
+	RepoFullName string
+	BranchName   string
+	Comment      string
+	UserID       int64
+	Robot        bool
+	RobotName    string
+	NewThread    bool
+}
+
+// AddGlobalComment posts a global comment on a merge request and returns the
+// new comment id when the API provides one.
+func (c *Client) AddGlobalComment(ctx context.Context, in AddGlobalCommentInput) (int64, error) {
+	if in.MergeID <= 0 || strings.TrimSpace(in.RepoFullName) == "" || strings.TrimSpace(in.BranchName) == "" || strings.TrimSpace(in.Comment) == "" || in.UserID <= 0 {
+		return 0, fmt.Errorf("srdcloud api: incomplete add-global-comment input")
+	}
+	body := map[string]any{
+		"mergeId":      in.MergeID,
+		"repoFullName": in.RepoFullName,
+		"branchName":   in.BranchName,
+		"rowComment":   in.Comment,
+		"robotComment": boolToInt(in.Robot),
+		"userId":       in.UserID,
+	}
+	if in.RobotName != "" {
+		body["robotName"] = in.RobotName
+	}
+	if in.NewThread {
+		body["newThread"] = 1
+	}
+	var data struct {
+		CommentID int64 `json:"commentId"`
+		ID        int64 `json:"id"`
+	}
+	if _, err := c.callAPI(ctx, http.MethodPost, "/api/codebackend/codeoutward/srdcode/v2/addGlobalComment", nil, body, &data); err != nil {
+		return 0, err
+	}
+	if data.CommentID > 0 {
+		return data.CommentID, nil
+	}
+	return data.ID, nil
+}
+
+// AddInlineCommentInput posts a file/line comment on a merge request.
+type AddInlineCommentInput struct {
+	MergeID      int64
+	RepoFullName string
+	BranchName   string
+	CommitID     string
+	FilePath     string
+	StartLine    int
+	EndLine      int
+	Comment      string
+	UserID       int64
+	Robot        bool
+	RobotName    string
+	DiffType     string
+}
+
+// AddInlineComment posts a line comment on a merge request.
+func (c *Client) AddInlineComment(ctx context.Context, in AddInlineCommentInput) (int64, error) {
+	if in.MergeID <= 0 || strings.TrimSpace(in.RepoFullName) == "" || strings.TrimSpace(in.BranchName) == "" ||
+		strings.TrimSpace(in.CommitID) == "" || strings.TrimSpace(in.FilePath) == "" ||
+		strings.TrimSpace(in.Comment) == "" || in.UserID <= 0 {
+		return 0, fmt.Errorf("srdcloud api: incomplete add-comment input")
+	}
+	body := map[string]any{
+		"mergeId":      in.MergeID,
+		"repoFullName": in.RepoFullName,
+		"branchName":   in.BranchName,
+		"commitId":     in.CommitID,
+		"filePath":     in.FilePath,
+		"startLine":    in.StartLine,
+		"endLine":      in.EndLine,
+		"rowComment":   in.Comment,
+		"robotComment": boolToInt(in.Robot),
+		"userId":       in.UserID,
+	}
+	if in.RobotName != "" {
+		body["robotName"] = in.RobotName
+	}
+	if in.DiffType != "" {
+		body["diffType"] = in.DiffType
+	}
+	var data struct {
+		CommentID int64 `json:"commentId"`
+		ID        int64 `json:"id"`
+	}
+	if _, err := c.callAPI(ctx, http.MethodPost, "/api/codebackend/codeoutward/srdcode/v2/addComment", nil, body, &data); err != nil {
+		return 0, err
+	}
+	if data.CommentID > 0 {
+		return data.CommentID, nil
+	}
+	return data.ID, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
