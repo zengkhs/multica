@@ -586,3 +586,50 @@ func TestWebhookEventAllowedByTriggerScope_GitLabMRActionFilter(t *testing.T) {
 		t.Fatal("GitLab MR close should be filtered out by filter [open, update, reopen]")
 	}
 }
+
+// ── 研发云 CloudEvents Debezium action extraction ───────────────────────────
+
+func TestWebhookActionCandidates_RdcloudDebezium(t *testing.T) {
+	payload := json.RawMessage(`{
+		"specversion":"1.0","id":"e1","source":"srdcloud","type":"code.notify.merge-request",
+		"data":{"op":"u","sourceTable":"dim_mr","after":{"action":"merge","state":"merged","mergeRequestStatus":6}}
+	}`)
+	found := map[string]bool{}
+	for _, c := range webhookActionCandidates("", payload) {
+		found[c] = true
+	}
+	for _, want := range []string{"u", "merge", "merged"} {
+		if !found[want] {
+			t.Errorf("expected %q in candidates, got %v", want, found)
+		}
+	}
+}
+
+func TestEvaluateWebhookTriggerScope_RdcloudActions(t *testing.T) {
+	// Full-type filter with an action constraint on the Debezium after row.
+	filters := []byte(`[{"event":"code.notify.merge-request","actions":["merge"]}]`)
+	allow := WebhookEnvelope{
+		Event:        "code.notify.merge-request",
+		EventPayload: json.RawMessage(`{"type":"code.notify.merge-request","data":{"op":"u","after":{"action":"merge","state":"merged"}}}`),
+	}
+	if !evaluateWebhookTriggerScope(filters, allow).Allowed {
+		t.Fatal("研发云 MR merge event should be allowed by action=[merge]")
+	}
+	deny := WebhookEnvelope{
+		Event:        "code.notify.merge-request",
+		EventPayload: json.RawMessage(`{"type":"code.notify.merge-request","data":{"op":"c","after":{"action":"open","state":"opened"}}}`),
+	}
+	if evaluateWebhookTriggerScope(filters, deny).Allowed {
+		t.Fatal("研发云 MR open event should be filtered out by action=[merge]")
+	}
+
+	// Debezium op filter on a branch ref-update event.
+	refFilters := []byte(`[{"event":"code.notify.ref-updated","actions":["u"]}]`)
+	refEnv := WebhookEnvelope{
+		Event:        "code.notify.ref-updated",
+		EventPayload: json.RawMessage(`{"type":"code.notify.ref-updated","data":{"op":"u","refupdate":{"project":"grp/repo"}}}`),
+	}
+	if !evaluateWebhookTriggerScope(refFilters, refEnv).Allowed {
+		t.Fatal("研发云 ref-updated op=u should be allowed")
+	}
+}

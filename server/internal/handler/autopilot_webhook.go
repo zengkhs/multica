@@ -924,6 +924,29 @@ func webhookActionCandidates(eventAction string, payload json.RawMessage) []stri
 				add(status)
 			}
 		}
+		// 研发云 CloudEvents 1.0: action/state/status live inside the CDC
+		// payload — Debezium `data.after` / `data.before`, `data.refupdate`,
+		// or a flat `data` object — not at the top level. Extract them so
+		// action filters work on message-center events the same way they do
+		// for GitHub/GitLab. `data.op` is the Debezium operation (c/u/d).
+		if data, ok := obj["data"].(map[string]any); ok {
+			if op, ok := data["op"].(string); ok {
+				add(op)
+			}
+			rows := []map[string]any{data}
+			for _, key := range []string{"after", "before", "refupdate"} {
+				if nested, ok := data[key].(map[string]any); ok {
+					rows = append(rows, nested)
+				}
+			}
+			for _, row := range rows {
+				for _, key := range []string{"action", "state", "status", "conclusion"} {
+					if v, ok := row[key].(string); ok {
+						add(v)
+					}
+				}
+			}
+		}
 	}
 	out := make([]string, 0, len(seen))
 	for v := range seen {
