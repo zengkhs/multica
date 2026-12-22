@@ -62,6 +62,7 @@ func init() {
 	loginCmd.Flags().Lookup("token").NoOptDefVal = tokenPromptSentinel
 	loginCmd.Flags().String(callbackHostFlag, "", callbackHostFlagHelp)
 	loginCmd.Flags().Bool("manual", false, "Manual SSO login: print authorize URL, read code from stdin (for SSH-only machines and containers)")
+	addRemoteLoginFlag(loginCmd)
 }
 
 func runLogin(cmd *cobra.Command, args []string) error {

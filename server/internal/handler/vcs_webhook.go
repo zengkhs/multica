@@ -208,8 +208,9 @@ func (h *Handler) HandleVCSWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 // vcsWebhookLookupBudget caps the provider calls one pull request event can make
-// (system-hook access check plus diff stats lookup).
-const vcsWebhookLookupBudget = 5 * time.Second
+// (system-hook access check plus diff stats lookup). A variable so tests can
+// time out a stalled provider sooner.
+var vcsWebhookLookupBudget = 5 * time.Second
 
 // isCloudEventsBatch reports whether the request is a CloudEvents 1.0 batch
 // push: the message center sets application/cloudevents-batch+json, and the
