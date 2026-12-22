@@ -60,7 +60,7 @@ func (t *managedRepoToken) failure() error {
 func (d *Daemon) managedCacheRemoteAuth(token *managedRepoToken, task activeRepoCheckoutTask, requestedURL string) repocache.RemoteAuthFunc {
 	workspaceID := task.WorkspaceID
 	return func(ctx context.Context, remoteURL string) (string, string, bool) {
-		if !isManagedGitHubRemote(remoteURL) || d.checkoutGitIdentityMode(task) != "bot" {
+		if !isManagedGitHubRemote(remoteURL) || d.checkoutConfiguredGitIdentityMode(task) != "bot" {
 			return "", "", false
 		}
 		registeredURL := d.resolveWorkspaceRepoURL(workspaceID, requestedURL)

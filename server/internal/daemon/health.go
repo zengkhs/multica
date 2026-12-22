@@ -895,7 +895,7 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			return
 		}
 		req.URL = registeredURL
-		effectiveGitMode := d.checkoutGitIdentityMode(activeTask)
+		effectiveGitMode := d.checkoutConfiguredGitIdentityMode(activeTask)
 		if effectiveGitMode != "bot" {
 			checkoutCtx = r.Context()
 		}

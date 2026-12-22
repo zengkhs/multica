@@ -2356,6 +2356,18 @@ func prAutoLinkEnabledForWorkspace(ws db.Workspace) (bool, error) {
 	return *s.GitHubAutoLinkPRsEnabled, nil
 }
 
+// autoLinkPRsEnabledForWorkspace reports whether GitHub PR auto-linking is
+// allowed, additionally requiring the GitHub master switch to be on. Git host
+// connections use prAutoLinkEnabledForWorkspace instead, since pausing GitHub
+// must not disable VCS auto-linking.
+func autoLinkPRsEnabledForWorkspace(ws db.Workspace) (bool, error) {
+	autoLink, err := prAutoLinkEnabledForWorkspace(ws)
+	if err != nil || !githubFeaturesEnabled(ws) {
+		return false, err
+	}
+	return autoLink, nil
+}
+
 // githubFeaturesEnabled reads the GitHub master switch. Absent means on.
 func githubFeaturesEnabled(ws db.Workspace) bool {
 	if len(ws.Settings) == 0 {
