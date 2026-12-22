@@ -369,3 +369,30 @@ func TestK8sDriverCachePVC(t *testing.T) {
 		t.Errorf("non-cache mount should stay emptyDir, got %v", other)
 	}
 }
+
+func TestRuntimeHostProxyEnv(t *testing.T) {
+	// Clear any ambient proxy vars, then set the two standard ones plus NO_PROXY.
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HTTP_PROXY", "http://proxy.example:3128")
+	t.Setenv("HTTPS_PROXY", "http://proxy.example:3128")
+	t.Setenv("NO_PROXY", "localhost,.srdcloud.cn,192.168.0.0/16")
+
+	got := make(map[string]string)
+	for _, e := range runtimeHostProxyEnv() {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", e)
+		}
+		got[k] = v
+	}
+	if got["HTTP_PROXY"] != "http://proxy.example:3128" ||
+		got["HTTPS_PROXY"] != "http://proxy.example:3128" ||
+		got["NO_PROXY"] != "localhost,.srdcloud.cn,192.168.0.0/16" {
+		t.Fatalf("proxy env = %v", got)
+	}
+	if len(got) != 3 {
+		t.Fatalf("unexpected extra proxy vars: %v", got)
+	}
+}

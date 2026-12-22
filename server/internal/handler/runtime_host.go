@@ -340,7 +340,7 @@ func NewK8sDriver(host, token, namespace string) *K8sDriver {
 	d := &K8sDriver{
 		// Default client always exists: a nil client would panic on the first
 		// API call instead of surfacing a clean error.
-		client:    &http.Client{Timeout: 30 * time.Second},
+		client:      &http.Client{Timeout: 30 * time.Second},
 		namespace:   namespace,
 		waitTimeout: runtimeHostK8sWaitTimeout,
 	}
@@ -473,10 +473,10 @@ type k8sHostAlias struct {
 }
 
 type k8sContainer struct {
-	Name         string            `json:"name"`
-	Image        string            `json:"image"`
-	Env          []k8sEnvVar       `json:"env,omitempty"`
-	VolumeMounts []k8sVolumeMount  `json:"volumeMounts,omitempty"`
+	Name         string           `json:"name"`
+	Image        string           `json:"image"`
+	Env          []k8sEnvVar      `json:"env,omitempty"`
+	VolumeMounts []k8sVolumeMount `json:"volumeMounts,omitempty"`
 }
 
 type k8sPodCreate struct {
@@ -688,11 +688,11 @@ func (d *K8sDriver) RemoveContainer(ctx context.Context, name string) error {
 // RuntimeHostProvisioner owns the container lifecycle. nil on the Handler
 // means the feature is off and every call site stays inert.
 type RuntimeHostProvisioner struct {
-	DB                dbExecutor
-	Queries           *db.Queries
-	PATCache          *auth.PATCache
-	Driver            RuntimeHostDriver
-	DriverName        string // 'docker' | 'k8s' — persisted in runtime_host.driver
+	DB         dbExecutor
+	Queries    *db.Queries
+	PATCache   *auth.PATCache
+	Driver     RuntimeHostDriver
+	DriverName string // 'docker' | 'k8s' — persisted in runtime_host.driver
 	// FallbackDriver serves existing rows provisioned with the OTHER engine
 	// during a gray rollout: switching the default driver must not tear down
 	// live hosts. Automatic paths keep a row on its recorded driver; only
@@ -701,7 +701,7 @@ type RuntimeHostProvisioner struct {
 	FallbackDriverName string
 	// CachePVC mirrors K8sDriver.CachePVC for the mount decision in
 	// attachCacheMount (k8s only; empty elsewhere).
-	CachePVC string
+	CachePVC          string
 	Image             string
 	Network           string
 	ServerURL         string // host → server base URL (container network)
@@ -710,7 +710,10 @@ type RuntimeHostProvisioner struct {
 	FacadeURL         string // host → signed vendor facade (HTTPS); empty = derive from GatewayURL
 	Model             string
 	ExtraHosts        []string
-	HTTPClient        *http.Client
+	// ProxyEnv carries the backend's outbound proxy variables (HTTP_PROXY,
+	// HTTPS_PROXY, NO_PROXY and lowercase variants) into each host container.
+	ProxyEnv   []string
+	HTTPClient *http.Client
 	// IdleTTL is the task-idle window before an active host is reclaimed.
 	// Zero disables the reaper; the reconciler's provisioning path is unaffected.
 	IdleTTL time.Duration
@@ -722,6 +725,26 @@ type RuntimeHostProvisioner struct {
 	// CacheTTL is how long an unused cache bucket survives. Zero disables the
 	// reaper but leaves the mount in place.
 	CacheTTL time.Duration
+}
+
+// runtimeHostProxyEnv returns the outbound proxy variables inherited by the
+// backend process, to be passed into each runtime-host container. Standard
+// toolchains (curl, mise, git, Go, Node) honor these names; NO_PROXY keeps
+// srdcloud.cn and in-cluster services direct so研发云 Git/API traffic is not
+// routed through the proxy. Lowercase variants are included for tools that
+// only consult them. Empty/unset variables are omitted.
+func runtimeHostProxyEnv() []string {
+	names := []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "no_proxy",
+	}
+	var env []string
+	for _, name := range names {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
 }
 
 // NewRuntimeHostProvisionerFromEnv builds the provisioner when the deployment
@@ -813,26 +836,27 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 		"idle_ttl", idleTTL.String(), "cache_dir", cacheDir, "cache_ttl", cacheTTL.String(),
 		"cache_pvc", cachePVC)
 	return &RuntimeHostProvisioner{
-		DB:                h.DB,
-		Queries:           h.Queries,
-		PATCache:          h.PATCache,
+		DB:                 h.DB,
+		Queries:            h.Queries,
+		PATCache:           h.PATCache,
 		Driver:             driverImpl,
 		DriverName:         driver,
 		FallbackDriver:     fallback,
 		FallbackDriverName: fallbackName,
 		CachePVC:           cachePVC,
-		Image:             image,
-		Network:           network,
-		ServerURL:         serverURL,
-		GatewayURL:        gatewayURL,
-		GatewayAdminToken: gatewayAdmin,
-		FacadeURL:         facadeURL,
-		Model:             model,
-		ExtraHosts:        extraHosts,
-		HTTPClient:        &http.Client{Timeout: 15 * time.Second},
-		IdleTTL:           idleTTL,
-		CacheDir:          cacheDir,
-		CacheTTL:          cacheTTL,
+		Image:              image,
+		Network:            network,
+		ServerURL:          serverURL,
+		GatewayURL:         gatewayURL,
+		GatewayAdminToken:  gatewayAdmin,
+		FacadeURL:          facadeURL,
+		Model:              model,
+		ExtraHosts:         extraHosts,
+		ProxyEnv:           runtimeHostProxyEnv(),
+		HTTPClient:         &http.Client{Timeout: 15 * time.Second},
+		IdleTTL:            idleTTL,
+		CacheDir:           cacheDir,
+		CacheTTL:           cacheTTL,
 	}
 }
 
@@ -1096,6 +1120,11 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 			"MULTICA_DAEMON_AUTO_RELOAD=false",
 		},
 	}
+	// Propagate the backend's outbound proxy settings so tools inside the host
+	// (mise/python/java/go installs, git, CLI) reach the internet through the
+	// same proxy as the backend. NO_PROXY keeps srdcloud.cn and cluster svcs
+	// direct. Without this, host shims try to connect directly and fail.
+	spec.Env = append(spec.Env, p.ProxyEnv...)
 	p.attachCacheMount(&spec)
 	if err := driver.EnsureContainer(ctx, spec); err != nil {
 		p.markHostFailed(ctx, hostID)
