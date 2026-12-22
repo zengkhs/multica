@@ -11,7 +11,12 @@ export interface GitHubSettings {
    * `enabled`.
    */
   prSidebar: boolean;
-  /** Co-authored-by trailer in agent commits. Implies `enabled`. */
+  /**
+   * Append `Co-authored-by: multica-agent <github@multica.ai>` in non-managed
+   * checkouts (host mode, unconnected repos, self-hosted Git). Implies
+   * `enabled`. Managed Bot triggerer attribution is controlled independently by
+   * each member's personal Git identity in Settings -> Profile (MUL-11664).
+   */
   coAuthor: boolean;
   /**
    * Auto-link issues ↔ PRs from webhook payloads. Workspace-level and
