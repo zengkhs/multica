@@ -1136,3 +1136,88 @@ func TestRdcloudManualLoginRelay(t *testing.T) {
 		"/auth/rdcloud/manual-poll?login_id="+url.QueryEscape(created.LoginID), nil)
 	testutil.Call(t, h.PollRdcloudLoginResult, replayReq).Want(http.StatusNotFound)
 }
+
+// rdcloudLoginWithProfile runs a successful RdcloudLogin against a canned
+// userinfo profile and returns the parsed LoginResponse.
+func rdcloudLoginWithProfile(t *testing.T, email, profileJSON string) LoginResponse {
+	t.Helper()
+	setRdcloudTestEnv(t)
+	h := newTestHandler(Config{AllowSignup: true})
+	h.Queries = testHandler.Queries
+	h.rdcloudOAuthHTTPClient = &http.Client{Transport: rdcloudRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case rdcloudTestTokenURL:
+			return rdcloudResponse(req, http.StatusOK, `{"access_token":"test-token"}`), nil
+		case rdcloudTestUserinfoURL:
+			return rdcloudResponse(req, http.StatusOK, profileJSON), nil
+		default:
+			t.Fatalf("unexpected srdcloud OAuth request: %s", req.URL)
+			return nil, nil
+		}
+	})}
+	req := httptest.NewRequest(http.MethodPost, "/auth/rdcloud",
+		strings.NewReader(`{"code":"test-code"}`))
+	var got LoginResponse
+	testutil.Call(t, h.RdcloudLogin, req).Want(http.StatusOK).JSON(&got)
+	return got
+}
+
+func TestRdcloudLoginSyncsGitIdentityOnFirstSignIn(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	email := "rdcloud-git-sync@example.com"
+	userID := dbfx.User(t, "rdcloud-git-sync", email)
+	profile := `{"name":"曾现华","email":"` + email + `"}`
+
+	got := rdcloudLoginWithProfile(t, email, profile)
+	if got.User.ID != userID {
+		t.Fatalf("resolved user = %q, want %q", got.User.ID, userID)
+	}
+	if got.User.GitName == nil || *got.User.GitName != "曾现华" {
+		t.Fatalf("git_name = %v, want 曾现华", got.User.GitName)
+	}
+	if got.User.GitEmail == nil || *got.User.GitEmail != email {
+		t.Fatalf("git_email = %v, want %s", got.User.GitEmail, email)
+	}
+
+	var gitName, gitEmail string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT COALESCE(git_name,''), COALESCE(git_email,'') FROM "user" WHERE id = $1`, userID).
+		Scan(&gitName, &gitEmail); err != nil {
+		t.Fatalf("read git identity: %v", err)
+	}
+	if gitName != "曾现华" || gitEmail != email {
+		t.Fatalf("persisted git identity = %q/%q, want 曾现华/%s", gitName, gitEmail, email)
+	}
+}
+
+func TestRdcloudLoginPreservesManualGitIdentity(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	email := "rdcloud-git-manual@example.com"
+	userID := dbfx.User(t, "rdcloud-git-manual", email, testutil.Cols{
+		"git_name":  "Manual Name",
+		"git_email": "manual@example.com",
+	})
+	profile := `{"name":"曾现华","email":"` + email + `"}`
+
+	got := rdcloudLoginWithProfile(t, email, profile)
+	if got.User.GitName == nil || *got.User.GitName != "Manual Name" {
+		t.Fatalf("git_name was overwritten: %v", got.User.GitName)
+	}
+	if got.User.GitEmail == nil || *got.User.GitEmail != "manual@example.com" {
+		t.Fatalf("git_email was overwritten: %v", got.User.GitEmail)
+	}
+
+	var gitName, gitEmail string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT COALESCE(git_name,''), COALESCE(git_email,'') FROM "user" WHERE id = $1`, userID).
+		Scan(&gitName, &gitEmail); err != nil {
+		t.Fatalf("read git identity: %v", err)
+	}
+	if gitName != "Manual Name" || gitEmail != "manual@example.com" {
+		t.Fatalf("persisted git identity = %q/%q, want Manual Name/manual@example.com", gitName, gitEmail)
+	}
+}

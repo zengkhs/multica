@@ -120,13 +120,14 @@ func (remotemcpUpstream) CallTool(ctx context.Context, endpoint, accessToken, na
 // remoteSupport is the Service state remote apps need. It is nil when the
 // deployment has no MCP apps secret key.
 type remoteSupport struct {
-	apps        map[string]RemoteApp
-	order       []string
-	box         Sealer
-	db          TxStarter
-	upstream    RemoteUpstream
-	redirectURI string
-	teamGate    composiointeg.TeamConnectGate
+	apps                 map[string]RemoteApp
+	order                []string
+	box                  Sealer
+	db                   TxStarter
+	upstream             RemoteUpstream
+	redirectURI          string
+	teamGate             composiointeg.TeamConnectGate
+	rdcloudIdentityToken RdcloudIdentityToken
 
 	mu    sync.Mutex
 	tools map[string]remoteToolCache
@@ -160,12 +161,13 @@ func newRemoteSupport(cfg Config, publicBase string) *remoteSupport {
 		upstream = remotemcpUpstream{}
 	}
 	r := &remoteSupport{
-		apps:        map[string]RemoteApp{},
-		box:         cfg.SecretBox,
-		db:          cfg.DB,
-		upstream:    upstream,
-		redirectURI: publicBase + RemoteCallbackPath,
-		tools:       map[string]remoteToolCache{},
+		apps:                 map[string]RemoteApp{},
+		box:                  cfg.SecretBox,
+		db:                   cfg.DB,
+		upstream:             upstream,
+		redirectURI:          publicBase + RemoteCallbackPath,
+		rdcloudIdentityToken: cfg.RdcloudIdentityToken,
+		tools:                map[string]remoteToolCache{},
 	}
 	for _, app := range apps {
 		slug := NormalizeSlug(app.Slug)
@@ -253,6 +255,9 @@ func (s *Service) BeginRemoteConnect(ctx context.Context, slug, scope string, wo
 	app, ok := s.RemoteApp(slug)
 	if !ok {
 		return "", composiointeg.ErrToolkitNotSupported
+	}
+	if app.Slug == RdcloudSlug {
+		return "", ErrRdcloudSSOManaged
 	}
 	if !ValidScope(scope) || !owner.Valid || !actor.Valid || !workspaceID.Valid {
 		return "", errors.New("connectedapps: invalid remote connect owner")
@@ -435,6 +440,11 @@ func (s *Service) remoteAccessToken(ctx context.Context, id pgtype.UUID, stale s
 	if err != nil || row.Status != "active" {
 		return "", ErrAccountMissing
 	}
+	// SSO-provisioned 研发云 connections hold no tokens of their own; the
+	// central rdcloud_identity refresher owns the token lineage.
+	if client, cerr := s.q.GetRemoteAppOAuthClientByID(ctx, row.OauthClientID); cerr == nil && isRdcloudProvisioned(client) {
+		return s.rdcloudToken(ctx, row)
+	}
 	if stale == "" && s.tokenFresh(row) {
 		if token, err := s.open(row.AccessToken); err == nil && token != "" {
 			return token, nil
@@ -480,6 +490,11 @@ func (s *Service) refreshRemote(ctx context.Context, id pgtype.UUID, stale strin
 	client, err := qtx.GetRemoteAppOAuthClientByID(ctx, row.OauthClientID)
 	if err != nil {
 		return expire("client_missing")
+	}
+	if isRdcloudProvisioned(client) {
+		// Token rotation belongs to rdcloud_identity's central refresher;
+		// re-resolving it here could race with the single-use refresh token.
+		return expire("identity_backed")
 	}
 	app, ok := s.RemoteApp(row.AppSlug)
 	if !ok {
@@ -546,6 +561,14 @@ func (s *Service) withRemoteToken(ctx context.Context, acct account, fn func(tok
 	}
 	err = fn(token)
 	if unauthorized(err) {
+		// Identity-backed 研发云 connections hold no tokens here; the central
+		// rdcloud_identity refresher owns the token lineage, so a provider 401
+		// must not expire the connection row itself.
+		if row, qerr := s.q.GetRemoteAppConnection(ctx, acct.connectionID); qerr == nil {
+			if client, cerr := s.q.GetRemoteAppOAuthClientByID(ctx, row.OauthClientID); cerr == nil && isRdcloudProvisioned(client) {
+				return ErrAccountMissing
+			}
+		}
 		if setErr := s.q.SetRemoteAppConnectionStatus(ctx, db.SetRemoteAppConnectionStatusParams{ID: acct.connectionID, Status: "expired"}); setErr != nil {
 			return setErr
 		}

@@ -13,19 +13,18 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/qoderruntime"
+	"github.com/multica-ai/multica/server/internal/srdcloud"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -39,7 +38,7 @@ const (
 	AgentGitIdentityModeHost = "host"
 
 	agentGitIdentityModeKey = "agent_git_identity_mode"
-	maxGitIdentityFieldLen  = 255
+	maxGitIdentityFieldLen  = srdcloud.MaxGitIdentityFieldLen
 
 	githubAppSlugCacheTTL         = 15 * time.Minute
 	githubBotUserCacheTTL         = 1 * time.Hour
@@ -667,35 +666,11 @@ func effectiveUserGitIdentity(displayName string, ghUserID pgtype.Int8, ghLogin,
 }
 
 func validateGitIdentityName(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
-	}
-	if utf8.RuneCountInString(trimmed) > maxGitIdentityFieldLen {
-		return "", fmt.Errorf("git_name exceeds %d characters", maxGitIdentityFieldLen)
-	}
-	if strings.ContainsAny(trimmed, "\r\n\x00<>") {
-		return "", errors.New("git_name contains disallowed characters")
-	}
-	return trimmed, nil
+	return srdcloud.ValidateGitIdentityName(raw)
 }
 
 func validateGitIdentityEmail(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
-	}
-	if utf8.RuneCountInString(trimmed) > maxGitIdentityFieldLen {
-		return "", fmt.Errorf("git_email exceeds %d characters", maxGitIdentityFieldLen)
-	}
-	if strings.ContainsAny(trimmed, "\r\n\x00<> \t") {
-		return "", errors.New("invalid git_email")
-	}
-	addr, err := mail.ParseAddress(trimmed)
-	if err != nil || addr == nil || addr.Address != trimmed || !strings.Contains(trimmed, "@") {
-		return "", errors.New("invalid git_email")
-	}
-	return trimmed, nil
+	return srdcloud.ValidateGitIdentityEmail(raw)
 }
 
 func isGitHubUserIdentityOAuthConfigured() bool {

@@ -64,6 +64,7 @@ var curatedApps = []CuratedApp{
 	{Slug: "figma", Name: "Figma"},
 	{Slug: "mobbin", Name: "Mobbin", Scope: ScopePersonal},
 	{Slug: "feishu", Name: "Feishu / Lark", Scope: ScopePersonal},
+	{Slug: RdcloudSlug, Name: "研发云", Scope: ScopePersonal},
 	{Slug: "sentry", Name: "Sentry", Scope: ScopeTeam},
 	{Slug: "posthog", Name: "PostHog", Scope: ScopeTeam},
 	{Slug: "hubspot", Name: "HubSpot", Scope: ScopeTeam},

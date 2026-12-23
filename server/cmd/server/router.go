@@ -1517,6 +1517,22 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 							PublicBaseURL: callbackBase,
 							Bus:           bus,
 						}
+						// 研发云 MCP app: provisioned from the existing SSO identity
+						// binding instead of an OAuth connect link.
+						if mcpURL := strings.TrimSpace(os.Getenv("RDCLOUD_MCP_URL")); mcpURL != "" {
+							base := appsCfg.RemoteApps
+							if base == nil {
+								base = connectedapps.BuiltinRemoteApps
+							}
+							appsCfg.RemoteApps = append(append([]connectedapps.RemoteApp(nil), base...),
+								connectedapps.RemoteApp{
+									Slug:     connectedapps.RdcloudSlug,
+									Name:     "研发云",
+									Endpoint: mcpURL,
+									Category: "developer tools",
+								})
+							appsCfg.RdcloudIdentityToken = h.RdcloudIdentityAccessToken
+						}
 						// Monthly app calls (MUL-10047) are metered only
 						// while Multica Cloud is connected.
 						if h.Entitlements != nil {
@@ -3172,6 +3188,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				r.Post("/team/requests", h.RequestTeamApp)
 				r.Delete("/team/requests", h.DismissTeamAppRequests)
 				r.Post("/personal/connect", h.ConnectPersonalApp)
+				r.Post("/rdcloud/team/provision", h.ProvisionRdcloudTeamApp)
 				r.Get("/rules", h.GetAppRules)
 				r.Put("/rules", h.UpdateAppRules)
 				r.Get("/activity", h.ListAppActivity)

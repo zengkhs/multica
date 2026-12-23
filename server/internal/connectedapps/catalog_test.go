@@ -16,9 +16,16 @@ func TestAppLabel(t *testing.T) {
 		"GoogleCalendar": "Google Calendar",
 		"hubspot":        "HubSpot",
 		"some_app":       "Some App",
+		RdcloudSlug:      "研发云",
 	} {
 		if got := appLabel(slug); got != want {
 			t.Errorf("appLabel(%q) = %q, want %q", slug, got, want)
 		}
+	}
+}
+
+func TestRdcloudCatalogEntry(t *testing.T) {
+	if !(Catalog{Mode: CatalogCurated}).Allows(RdcloudSlug) {
+		t.Fatal("rdcloud must be allowed in curated catalogs")
 	}
 }

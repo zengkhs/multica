@@ -2,7 +2,6 @@ package handler
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -47,18 +46,8 @@ type rdcloudWriteCommentRequest struct {
 // A missing/expired rdcloud identity means the user has not linked 研发云 SSO,
 // so the write cannot be attributed and is refused.
 func (h *Handler) rdcloudActingUserID(w http.ResponseWriter, r *http.Request) (int64, bool) {
-	userID := strings.TrimSpace(requestUserID(r))
-	if userID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return 0, false
-	}
-	cred, err := h.rdcloudFreshAccessToken(r.Context(), parseUUID(userID))
-	if err != nil {
-		if errors.Is(err, errRdcloudNotUsable) {
-			writeError(w, http.StatusForbidden, "研发云 account not linked or expired")
-		} else {
-			writeError(w, http.StatusServiceUnavailable, "failed to resolve 研发云 identity")
-		}
+	cred, ok := h.rdcloudActingCredential(w, r)
+	if !ok {
 		return 0, false
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(cred.RdcloudUserID), 10, 64)

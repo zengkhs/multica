@@ -165,6 +165,23 @@ describe("GitIdentitySection", () => {
     ).toBeInTheDocument();
   });
 
+  it("displays the synced Git identity from srdcloud login with an attribution preview", () => {
+    userRef.current = {
+      ...userRef.current,
+      name: "曾现华",
+      git_name: "曾现华",
+      git_email: "zeng@company.example",
+    };
+
+    render(<GitIdentitySection />, { wrapper: Wrapper });
+
+    expect(screen.getByLabelText(/Git commit name/i)).toHaveValue("曾现华");
+    expect(screen.getByLabelText(/Git commit email/i)).toHaveValue("zeng@company.example");
+    expect(
+      screen.getByText("Co-authored-by: 曾现华 <zeng@company.example>"),
+    ).toBeInTheDocument();
+  });
+
   it("refreshes /api/me on window focus after starting Desktop GitHub connect", async () => {
     const user = userEvent.setup();
     isDesktopRef.current = true;

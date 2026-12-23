@@ -1191,16 +1191,22 @@ daemon_stale_reason() {
 # identity and pointed at that environment's API — exactly how CLEAN_ENV and
 # the profile written above launch it (server/cmd/multica/dev_env_profile.go).
 start_daemon() {
-  local status state pid build_commit bin_hash reason active
+  local status state pid build_commit bin_hash reason active cli_version
 
   # Built, never `go run`: the daemon records its own executable path at startup
   # and re-execs it as the execution-environment helper for every task. Under
   # `go run` the toolchain deletes that binary when the launcher exits, so the
   # daemon registers, heartbeats, and then fails every task with
   # "fork/exec .../go-build.../exe/multica: no such file or directory".
+  #
+  # `main.version` must be stamped the same way the Makefile does it: without
+  # it the binary falls back to "dev", the daemon reports cli_version="dev",
+  # and the quick-create CLI gate treats that as missing (it only exempts the
+  # git-describe shape, e.g. v0.14.3-167-g8143c1b84).
   info "Building $MULTICA_BIN (a go run daemon would fail every task later)."
   build_commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
-  (cd "$REPO_ROOT/server" && go build -ldflags "-X main.buildCommit=$build_commit" -o bin/multica ./cmd/multica) || die "Failed to build the multica CLI."
+  cli_version="$(git -C "$REPO_ROOT" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
+  (cd "$REPO_ROOT/server" && go build -ldflags "-X main.version=$cli_version -X main.commit=$build_commit -X main.buildCommit=$build_commit" -o bin/multica ./cmd/multica) || die "Failed to build the multica CLI."
   bin_hash="$(file_sha256 "$MULTICA_BIN")"
 
   status="$(daemon_status_json)"

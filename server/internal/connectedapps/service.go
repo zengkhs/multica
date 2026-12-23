@@ -117,6 +117,9 @@ type Config struct {
 	RemoteApps     []RemoteApp
 	RemoteUpstream RemoteUpstream
 	LarkUpstream   LarkUpstream
+	// RdcloudIdentityToken reads the live 研发云 token from rdcloud_identity,
+	// the single refresh authority for SSO-provisioned connections.
+	RdcloudIdentityToken RdcloudIdentityToken
 }
 
 // Service is the connected-apps runtime: overlay, gateway, and confirmations.

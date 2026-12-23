@@ -79,7 +79,10 @@ export function RdcloudRepoPicker({
       .then((resp) => {
         if (cancelled) return;
         setProjects(resp.projects);
-        setProjectId((current) => current || resp.projects[0]?.id || "");
+        // Always start from the first project of this connection: keeping the
+        // previous project id would leave the Select showing an id that is not
+        // in the new list (and fetch repositories for a foreign project).
+        setProjectId(resp.projects[0]?.id ?? "");
       })
       .catch(() => {
         if (!cancelled) toast.error(t(($) => $.vcs.rdcloud_projects_failed));
@@ -191,7 +194,10 @@ export function RdcloudRepoPicker({
           <DialogTitle>{t(($) => $.vcs.rdcloud_picker_title)}</DialogTitle>
           <DialogDescription>{t(($) => $.vcs.rdcloud_picker_description)}</DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        {/* min-w-0: DialogContent is a grid, and without it the nowrap repo
+            names/descriptions below raise the auto column's min-content width
+            past the dialog, clipping the select, the list and the footer. */}
+        <div className="min-w-0 space-y-3">
           <div className="space-y-1.5">
             <Label htmlFor="rdcloud-project">{t(($) => $.vcs.rdcloud_project_label)}</Label>
             <Select
@@ -200,12 +206,14 @@ export function RdcloudRepoPicker({
                 label: project.display_name || project.name || project.id,
               }))}
               value={projectId}
-              onValueChange={(value) => setProjectId(String(value))}
+              onValueChange={(value) => {
+                if (value != null) setProjectId(String(value));
+              }}
             >
               <SelectTrigger id="rdcloud-project" className="w-full" disabled={projectsLoading}>
                 <SelectValue placeholder={t(($) => $.vcs.rdcloud_project_placeholder)} />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent align="start" alignItemWithTrigger={false}>
                 {projects.map((project) => (
                   <SelectItem key={project.id} value={project.id}>
                     {project.display_name || project.name || project.id}
@@ -220,7 +228,7 @@ export function RdcloudRepoPicker({
             value={search}
             onChange={(event) => setSearch(event.target.value)}
           />
-          <div className="max-h-72 divide-y overflow-y-auto rounded-md border">
+          <div className="max-h-72 min-w-0 divide-y overflow-x-hidden overflow-y-auto rounded-md border">
             {projectsLoading || repositoriesLoading ? (
               <p className="px-3 py-6 text-center text-caption text-muted-foreground">
                 {t(($) => $.vcs.rdcloud_loading)}
@@ -240,7 +248,7 @@ export function RdcloudRepoPicker({
                   <label
                     key={repository.id}
                     htmlFor={`rdcloud-repository-${repository.id}`}
-                    className="flex items-start gap-3 px-3 py-2.5"
+                    className="flex min-w-0 items-start gap-3 px-3 py-2.5"
                   >
                     <Checkbox
                       id={`rdcloud-repository-${repository.id}`}
@@ -250,12 +258,14 @@ export function RdcloudRepoPicker({
                       className="mt-0.5"
                     />
                     <span className="min-w-0 flex-1 space-y-0.5">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-body font-medium">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="min-w-0 truncate text-body font-medium">
                           {repository.full_name}
                         </span>
                         {added ? (
-                          <Badge variant="outline">{t(($) => $.vcs.rdcloud_added_badge)}</Badge>
+                          <Badge variant="outline" className="shrink-0">
+                            {t(($) => $.vcs.rdcloud_added_badge)}
+                          </Badge>
                         ) : null}
                       </span>
                       {repository.description ? (

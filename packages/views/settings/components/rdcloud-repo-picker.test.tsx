@@ -122,6 +122,34 @@ describe("RdcloudRepoPicker", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  it("switches the project from the select and reloads its repositories", async () => {
+    mockListProjects.mockResolvedValue({
+      projects: [
+        { id: "105799", name: "zzzhhw", display_name: "株洲智慧环卫" },
+        { id: "200001", name: "zj", display_name: "住建-泛行业应用" },
+      ],
+      total: 2,
+      page: 1,
+    });
+    const user = userEvent.setup();
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await screen.findByText("zzzhhw/oms-hw");
+
+    await user.click(document.getElementById("rdcloud-project")!);
+    await user.click(await screen.findByRole("option", { name: "住建-泛行业应用" }));
+
+    await waitFor(() =>
+      expect(mockListRepositories).toHaveBeenLastCalledWith("ws-1", "conn-1", {
+        project_id: "200001",
+        search: "",
+        page: 1,
+        page_size: 50,
+      }),
+    );
+  });
+
   it("searches within the selected project", async () => {
     const user = userEvent.setup();
     renderWithI18n(

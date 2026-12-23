@@ -83,6 +83,115 @@ func TestListRepositories(t *testing.T) {
 	}
 }
 
+func TestResolveUserAccount(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"0","data":[
+			{"userId":"0","userAccount":"","failReason":"not found"},
+			{"userId":"98765","userAccount":"zhangsan","userName":"张三"}
+		]}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	account, err := c.ResolveUserAccount(context.Background(), "98765")
+	if err != nil {
+		t.Fatalf("ResolveUserAccount: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/usercenterbackend/srdefadmin/v1/list-by-users" {
+		t.Errorf("request = %s %s", gotMethod, gotPath)
+	}
+	data, _ := gotBody["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("request body = %+v", gotBody)
+	}
+	if row, _ := data[0].(map[string]any); row["userId"] != "98765" {
+		t.Errorf("request row = %+v", row)
+	}
+	if account != "zhangsan" {
+		t.Errorf("account = %q, want zhangsan", account)
+	}
+	if _, err := c.ResolveUserAccount(context.Background(), ""); err == nil {
+		t.Error("empty user id should fail")
+	}
+}
+
+func TestListUserProjects(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"0","data":[
+			{"companyName":"智慧城市事业部","companyId":"7","projects":[
+				{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫","projectRole":"member"}
+			]},
+			{"companyName":"另一部门","companyId":"8","projects":[
+				{"projectId":"105800","projectName":"other","projectDisplayName":"其他项目","companyName":"覆盖公司"}
+			]}
+		]}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	projects, err := c.ListUserProjects(context.Background(), "zhangsan")
+	if err != nil {
+		t.Fatalf("ListUserProjects: %v", err)
+	}
+	if gotPath != "/api/usercenterbackend/srdefadmin/v1/list-projects-by-user" || gotQuery != "userAccount=zhangsan" {
+		t.Errorf("request = %s?%s", gotPath, gotQuery)
+	}
+	if len(projects) != 2 {
+		t.Fatalf("projects = %+v", projects)
+	}
+	if projects[0].ID != "105799" || projects[0].CompanyName != "智慧城市事业部" {
+		t.Errorf("first project = %+v", projects[0])
+	}
+	if projects[1].CompanyName != "覆盖公司" {
+		t.Errorf("company name should not be overwritten: %+v", projects[1])
+	}
+	if _, err := c.ListUserProjects(context.Background(), ""); err == nil {
+		t.Error("empty user account should fail")
+	}
+}
+
+func TestListUserRepositories(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"200","data":{"dataList":[{
+			"id":477819,"repositoryDisplayName":"iotc","repositoryName":"iotc","repoFullName":"zzzhhw/iotc",
+			"projId":105799,"gerritClusterUrl":"https://code.srdcloud.cn/","gitType":2
+		}],"dataCount":1,"pageNum":1,"pageCount":1}}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	page, err := c.ListUserRepositories(context.Background(), "105799", "98765", 1, 20, "iotc")
+	if err != nil {
+		t.Fatalf("ListUserRepositories: %v", err)
+	}
+	if gotPath != "/api/codebackend/codeoutward/srdcode/v2/searchAuthRepoListByUserId" {
+		t.Errorf("path = %q", gotPath)
+	}
+	if gotQuery != "pageNum=1&pageSize=20&projectId=105799&searchRepoName=iotc&userId=98765" {
+		t.Errorf("query = %q", gotQuery)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != 477819 || page.Total != 1 {
+		t.Errorf("page = %+v", page)
+	}
+	if _, err := c.ListUserRepositories(context.Background(), "105799", "", 1, 20, ""); err == nil {
+		t.Error("empty user id should fail")
+	}
+	if _, err := c.ListUserRepositories(context.Background(), "", "98765", 1, 20, ""); err == nil {
+		t.Error("empty project id should fail")
+	}
+}
+
 func TestMRDiffStatsPagesThroughFileChanges(t *testing.T) {
 	var detailCalls, fileCalls int32
 	var lastBody map[string]any

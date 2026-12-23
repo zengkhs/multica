@@ -562,6 +562,11 @@ func (h *Handler) ConnectPersonalApp(w http.ResponseWriter, r *http.Request) {
 	} else {
 		url, err = h.Composio.BeginConnectReturning(r.Context(), member.UserID, workspaceID, req.ToolkitSlug, req.ReturnTo, req.Desktop)
 	}
+	if errors.Is(err, connectedapps.ErrRdcloudSSOManaged) {
+		writeErrorCode(w, http.StatusBadRequest, "sso_managed",
+			"研发云 connects through 研发云 SSO login; no separate OAuth connection is needed.")
+		return
+	}
 	if err != nil {
 		writeConnectError(w, r, err)
 		return

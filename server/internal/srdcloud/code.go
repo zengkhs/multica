@@ -143,6 +143,77 @@ func (c *Client) ListProjects(ctx context.Context, page, pageSize int) (ProjectP
 	return ProjectPage{Items: items, Total: total, Page: outPage}, nil
 }
 
+// ResolveUserAccount resolves a 研发云 user id to the login account name that
+// list-projects-by-user expects (list-by-users, lookup by userId).
+func (c *Client) ResolveUserAccount(ctx context.Context, userID string) (string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return "", fmt.Errorf("srdcloud api: user id is required")
+	}
+	body := map[string]any{"data": []map[string]string{{"userId": userID}}}
+	var users []struct {
+		UserID      string `json:"userId"`
+		UserAccount string `json:"userAccount"`
+		FailReason  string `json:"failReason"`
+	}
+	if _, err := c.callAPI(ctx, http.MethodPost, "/api/usercenterbackend/srdefadmin/v1/list-by-users", nil, body, &users); err != nil {
+		return "", err
+	}
+	// Prefer the row whose id matches the request; fall back to the first
+	// resolved account so gateways that echo a different id shape still work.
+	for _, u := range users {
+		if account := strings.TrimSpace(u.UserAccount); account != "" && (u.UserID == "" || u.UserID == userID) {
+			return account, nil
+		}
+	}
+	for _, u := range users {
+		if account := strings.TrimSpace(u.UserAccount); account != "" {
+			return account, nil
+		}
+	}
+	return "", &APIError{Status: http.StatusOK, Code: "404", Message: "研发云 account not found"}
+}
+
+// ListUserProjects lists the projects a 研发云 account is a member of
+// (list-projects-by-user). The platform returns every company group and its
+// projects in one payload; groups are flattened into a single project list.
+func (c *Client) ListUserProjects(ctx context.Context, userAccount string) ([]Project, error) {
+	userAccount = strings.TrimSpace(userAccount)
+	if userAccount == "" {
+		return nil, fmt.Errorf("srdcloud api: user account is required")
+	}
+	q := url.Values{"userAccount": {userAccount}}
+	var raw json.RawMessage
+	if _, err := c.callAPI(ctx, http.MethodGet, "/api/usercenterbackend/srdefadmin/v1/list-projects-by-user", q, nil, &raw); err != nil {
+		return nil, err
+	}
+	var groups []struct {
+		CompanyName string    `json:"companyName"`
+		Projects    []Project `json:"projects"`
+	}
+	if err := json.Unmarshal(raw, &groups); err == nil {
+		out := make([]Project, 0)
+		for _, g := range groups {
+			for _, p := range g.Projects {
+				if p.CompanyName == "" {
+					p.CompanyName = g.CompanyName
+				}
+				out = append(out, p)
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	// Defensive: accept a flat project array as well as the documented
+	// company-grouped shape.
+	var flat []Project
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return nil, fmt.Errorf("srdcloud api: decode user projects: %w", err)
+	}
+	return flat, nil
+}
+
 // ── Repositories ────────────────────────────────────────────────────────────
 
 // Repository is one 研发云 code repository.
@@ -188,17 +259,40 @@ func (c *Client) ListRepositories(ctx context.Context, projectID string, page, p
 	if projectID == "" {
 		return RepositoryPage{}, fmt.Errorf("srdcloud api: project id is required")
 	}
+	return c.listRepositories(ctx, "/api/codebackend/codeoutward/srdcode/v2/searchAuthRepoList",
+		url.Values{"projectId": {projectID}}, page, pageSize, search)
+}
+
+// ListUserRepositories lists the repositories of one project that a specific
+// 研发云 user is authorized to access (searchAuthRepoListByUserId), optionally
+// filtered by name. This is what the workspace repo picker uses so the list
+// reflects the signed-in user's permissions, not the capability-open account's.
+func (c *Client) ListUserRepositories(ctx context.Context, projectID, userID string, page, pageSize int, search string) (RepositoryPage, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return RepositoryPage{}, fmt.Errorf("srdcloud api: project id is required")
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return RepositoryPage{}, fmt.Errorf("srdcloud api: user id is required")
+	}
+	return c.listRepositories(ctx, "/api/codebackend/codeoutward/srdcode/v2/searchAuthRepoListByUserId",
+		url.Values{"projectId": {projectID}, "userId": {userID}}, page, pageSize, search)
+}
+
+func (c *Client) listRepositories(ctx context.Context, path string, base url.Values, page, pageSize int, search string) (RepositoryPage, error) {
 	if page < 1 {
 		page = 1
 	}
 	if pageSize < 1 || pageSize > 100 {
 		pageSize = 20
 	}
-	q := url.Values{
-		"projectId": {projectID},
-		"pageNum":   {strconv.Itoa(page)},
-		"pageSize":  {strconv.Itoa(pageSize)},
+	q := url.Values{}
+	for key, values := range base {
+		q[key] = values
 	}
+	q.Set("pageNum", strconv.Itoa(page))
+	q.Set("pageSize", strconv.Itoa(pageSize))
 	if s := strings.TrimSpace(search); s != "" {
 		q.Set("searchRepoName", s)
 	}
@@ -208,7 +302,7 @@ func (c *Client) ListRepositories(ctx context.Context, projectID string, page, p
 		PageNum   int          `json:"pageNum"`
 		PageCount int          `json:"pageCount"`
 	}
-	if _, err := c.callAPI(ctx, http.MethodGet, "/api/codebackend/codeoutward/srdcode/v2/searchAuthRepoList", q, nil, &data); err != nil {
+	if _, err := c.callAPI(ctx, http.MethodGet, path, q, nil, &data); err != nil {
 		return RepositoryPage{}, err
 	}
 	pageNum := data.PageNum

@@ -104,7 +104,11 @@ function DialogContent({
             // fits is unaffected. `overflow-auto` shares tailwind-merge's
             // conflict group with `overflow-hidden`, so a dialog that manages
             // its own scrolling still opts out by passing that.
-            "fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100%-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-auto rounded-dialog bg-surface-raised p-4 text-body text-popover-foreground shadow-floating ring-1 ring-floating-border outline-none sm:max-w-sm ease-ui-out data-ending-style:duration-100 data-ending-style:ease-ui-in data-starting-style:opacity-0 data-starting-style:scale-95 data-ending-style:opacity-0 data-ending-style:scale-95 motion-reduce:transition-none",
+            // `grid-cols-1` (minmax(0, 1fr)) pins the single column to the
+            // dialog's width; with a bare `grid`, a child's min-content width
+            // (nowrap text, a wide table) pushes the column past the dialog and
+            // clips everything on the right, footer included.
+            "fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100%-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-auto rounded-dialog bg-surface-raised p-4 text-body text-popover-foreground shadow-floating ring-1 ring-floating-border outline-none sm:max-w-sm grid-cols-1 ease-ui-out data-ending-style:duration-100 data-ending-style:ease-ui-in data-starting-style:opacity-0 data-starting-style:scale-95 data-ending-style:opacity-0 data-ending-style:scale-95 motion-reduce:transition-none",
             animateSize
               ? "transition-[opacity,scale,width,max-width,height] [interpolate-size:allow-keywords] duration-200"
               : "transition-[opacity,scale] duration-150",

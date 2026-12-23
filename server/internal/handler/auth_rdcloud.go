@@ -23,6 +23,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/logger"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
+	"github.com/multica-ai/multica/server/internal/srdcloud"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -704,11 +705,35 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 		needsUpdate = true
 	}
 
+	// Auto-sync the Git commit identity from the srdcloud profile on sign-in so
+	// agents attributing commits / PRs to this user have a name and email
+	// without manual configuration. SyncGitIdentity only fills empty fields and
+	// never clobbers an explicit manual override or a linked GitHub identity.
+	gitSync := srdcloud.SyncGitIdentity(srdcloud.GitIdentitySyncInput{
+		CurrentGitName:  user.GitName.String,
+		CurrentGitEmail: user.GitEmail.String,
+		GithubLinked:    user.GithubUserID.Valid,
+		DisplayName:     profile.displayName(),
+		Email:           email,
+	})
+	newGitName := user.GitName
+	newGitEmail := user.GitEmail
+	if gitSync.GitName != "" {
+		newGitName = pgtype.Text{String: gitSync.GitName, Valid: true}
+		needsUpdate = true
+	}
+	if gitSync.GitEmail != "" {
+		newGitEmail = pgtype.Text{String: gitSync.GitEmail, Valid: true}
+		needsUpdate = true
+	}
+
 	if needsUpdate {
 		updated, err := h.Queries.UpdateUser(r.Context(), db.UpdateUserParams{
 			ID:        user.ID,
 			Name:      newName,
 			AvatarUrl: newAvatar,
+			GitName:   newGitName,
+			GitEmail:  newGitEmail,
 		})
 		if err == nil {
 			user = updated
@@ -719,6 +744,10 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 	// a persistence failure must not lock the user out of the session they
 	// just authenticated for.
 	h.persistRdcloudIdentity(r.Context(), user, profile, tok)
+
+	// Seed the 研发云 MCP personal connection from this SSO identity so agents
+	// can act as the user without a separate OAuth connect click.
+	h.provisionRdcloudPersonalApps(r.Context(), user.ID)
 
 	// Plan A: asynchronously provision the user's container runtime host.
 	// Never blocks or fails the login — the reconciler retries on its tick.

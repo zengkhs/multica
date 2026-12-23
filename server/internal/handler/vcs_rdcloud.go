@@ -14,9 +14,11 @@ import (
 )
 
 // 研发云 repository browsing. A rdcloud connection only stores the instance
-// URL and token, so these admin-only endpoints let a workspace admin list the
-// projects and repositories the deployment's capability-open credentials can
-// see and add the chosen repositories to the workspace's repo list.
+// URL and token, so these endpoints let a workspace admin list the projects
+// and repositories that the signed-in user's own 研发云 identity has access to
+// and add the chosen repositories to the workspace's repo list. The capability-
+// open account only signs the outbound calls; visibility is scoped to the
+// current user's permissions.
 
 type rdcloudProjectResponse struct {
 	ID          string `json:"id"`
@@ -111,24 +113,57 @@ func writeRdcloudAPIError(w http.ResponseWriter, action string, err error) {
 	writeError(w, http.StatusBadGateway, "failed to "+action)
 }
 
+// rdcloudActingCredential resolves the authenticated caller's 研发云 binding.
+// Browsing and write calls are signed by the deployment's capability-open
+// account but scoped to the signed-in user's permissions, so an unlinked or
+// expired binding is refused instead of falling back to the external account.
+func (h *Handler) rdcloudActingCredential(w http.ResponseWriter, r *http.Request) (*rdcloudCredential, bool) {
+	userID := strings.TrimSpace(requestUserID(r))
+	if userID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	cred, err := h.rdcloudFreshAccessToken(r.Context(), parseUUID(userID))
+	if err != nil {
+		if errors.Is(err, errRdcloudNotUsable) {
+			writeError(w, http.StatusForbidden, "研发云 account not linked or expired")
+		} else {
+			writeError(w, http.StatusServiceUnavailable, "failed to resolve 研发云 identity")
+		}
+		return nil, false
+	}
+	return cred, true
+}
+
 // ListRdcloudProjects (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/projects)
-// lists the 研发云 projects visible to the deployment's external account.
+// lists the 研发云 projects the signed-in user is a member of. The
+// capability-open account only signs the request; visibility is the current
+// user's own project membership.
 func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.loadRdcloudConnection(w, r); !ok {
 		return
 	}
-	page, size := parsePageParams(r, 50, 100)
-	result, err := h.srdcloudAPI().ListProjects(r.Context(), page, size)
+	cred, ok := h.rdcloudActingCredential(w, r)
+	if !ok {
+		return
+	}
+	client := h.srdcloudAPI()
+	account, err := client.ResolveUserAccount(r.Context(), cred.RdcloudUserID)
+	if err != nil {
+		writeRdcloudAPIError(w, "resolve 研发云 account", err)
+		return
+	}
+	projects, err := client.ListUserProjects(r.Context(), account)
 	if err != nil {
 		writeRdcloudAPIError(w, "list 研发云 projects", err)
 		return
 	}
 	out := rdcloudProjectListResponse{
-		Projects: make([]rdcloudProjectResponse, 0, len(result.Items)),
-		Total:    result.Total,
-		Page:     result.Page,
+		Projects: make([]rdcloudProjectResponse, 0, len(projects)),
+		Total:    len(projects),
+		Page:     1,
 	}
-	for _, p := range result.Items {
+	for _, p := range projects {
 		out.Projects = append(out.Projects, rdcloudProjectResponse{
 			ID:          p.ID,
 			Name:        p.Name,
@@ -140,8 +175,9 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListRdcloudRepositories (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/repositories?project_id=)
-// lists the repositories of one 研发云 project that the external account can
-// access, with the clone URL the repository picker adds to the workspace.
+// lists the repositories of one 研发云 project that the signed-in user is
+// authorized to access, with the clone URL the repository picker adds to the
+// workspace.
 func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.loadRdcloudConnection(w, r); !ok {
 		return
@@ -151,8 +187,12 @@ func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "project_id is required")
 		return
 	}
+	cred, ok := h.rdcloudActingCredential(w, r)
+	if !ok {
+		return
+	}
 	page, size := parsePageParams(r, 20, 100)
-	result, err := h.srdcloudAPI().ListRepositories(r.Context(), projectID, page, size, r.URL.Query().Get("search"))
+	result, err := h.srdcloudAPI().ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, r.URL.Query().Get("search"))
 	if err != nil {
 		writeRdcloudAPIError(w, "list 研发云 repositories", err)
 		return
