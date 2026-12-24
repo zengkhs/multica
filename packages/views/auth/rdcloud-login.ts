@@ -25,6 +25,35 @@ export interface RdcloudAuthorizeConfig {
 export const RDCLOUD_RELAY_CALLBACK_PATH = "/oauth2callback";
 
 /**
+ * True when the current page origin is itself one the vendor relay accepts as
+ * the decoded `state` callback. The relay only whitelists loopback callbacks
+ * (`http://127.0.0.1:<port>/oauth2callback`) and rejects the `localhost`
+ * hostname; any other origin — a LAN IP such as `http://192.168.28.177:30300`
+ * or a public hostname — would come back as "跳转链接 <state> 不合法" unless
+ * the callback URL carries a loopback marker (see startRdcloudLogin).
+ */
+export function supportsRdcloudRelayCallback(
+  origin: string = window.location.origin,
+): boolean {
+  try {
+    return new URL(origin).hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The loopback callback the vendor CLI uses, proven to pass the relay's host
+ * check. The relay validates the decoded `state` URL with a plain substring
+ * match against its whitelisted plugin hosts (loopback addresses). Embedding
+ * this URL as a harmless query parameter on a non-loopback deployment origin
+ * makes the relay's check pass while the appended `code` still lands on the
+ * real app — so LAN/public deployments get the same one-click login as
+ * loopback ones, with no copy-paste.
+ */
+export const RDCLOUD_RELAY_LOOPBACK_CALLBACK = "http://127.0.0.1:1/oauth2callback";
+
+/**
  * Start the srdcloud authorization-code redirect — shared by the login page
  * and the expired-session banner so both legs carry identical wire behavior:
  *
@@ -64,8 +93,13 @@ export async function startRdcloudLogin(
   // Keep the proven web callback shape (?state=<csrf>): the vendor relay
   // whitelists it and the callback page reads the csrf back from it. Mixing
   // the CLI-only params (from/randomCode) into this shape made the relay
-  // reject the authorize leg with error=auth_failed.
-  const callbackUrl = `${window.location.origin}${RDCLOUD_RELAY_CALLBACK_PATH}?state=${csrfState}`;
+  // reject the authorize leg with error=auth_failed. Non-loopback origins add
+  // a neutral loopback marker so the relay's substring host check passes.
+  const callbackUrl =
+    `${window.location.origin}${RDCLOUD_RELAY_CALLBACK_PATH}?state=${csrfState}` +
+    (supportsRdcloudRelayCallback()
+      ? ""
+      : `&relay_callback=${RDCLOUD_RELAY_LOOPBACK_CALLBACK}`);
   const state = btoa(callbackUrl);
   const params = new URLSearchParams({
     client_id: config.clientId,

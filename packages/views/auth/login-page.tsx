@@ -341,18 +341,6 @@ export function LoginPage({
     window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
   };
 
-  const handleRdcloudLogin = async () => {
-    if (!rdcloud) return;
-    // Shared with the expired-session banner: PKCE S256 + single-use CSRF
-    // state, no scope (the vendor is not OIDC). See rdcloud-login.ts.
-    const started = await startRdcloudLogin(rdcloud, rdcloud.statePayload);
-    if (!started) {
-      // SubtleCrypto unavailable (non-secure context): fail visibly instead
-      // of redirecting into a flow the callback cannot complete.
-      setError(t(($) => $.web.callback.login_failed));
-    }
-  };
-
   const handleRdcloudManualLogin = async () => {
     if (!rdcloud) return;
     setLoading(true);
@@ -372,6 +360,18 @@ export function LoginPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : t(($) => $.web.callback.login_failed));
       setLoading(false);
+    }
+  };
+
+  const handleRdcloudLogin = async () => {
+    if (!rdcloud) return;
+    // Shared with the expired-session banner: PKCE S256 + single-use CSRF
+    // state, no scope (the vendor is not OIDC). See rdcloud-login.ts.
+    const started = await startRdcloudLogin(rdcloud, rdcloud.statePayload);
+    if (!started) {
+      // SubtleCrypto unavailable (non-secure context): fail visibly instead
+      // of redirecting into a flow the callback cannot complete.
+      setError(t(($) => $.web.callback.login_failed));
     }
   };
 

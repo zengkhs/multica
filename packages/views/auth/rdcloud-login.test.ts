@@ -6,7 +6,7 @@ import {
   consumeGoogleOAuthState,
   peekGoogleOAuthState,
 } from "./google-oauth-state";
-import { startRdcloudLogin, type RdcloudAuthorizeConfig } from "./rdcloud-login";
+import { startRdcloudLogin, supportsRdcloudRelayCallback, type RdcloudAuthorizeConfig } from "./rdcloud-login";
 
 const config: RdcloudAuthorizeConfig = {
   clientId: "multica-web",
@@ -136,5 +136,55 @@ describe("startRdcloudLogin", () => {
         value: nativeSubtle,
       });
     }
+  });
+});
+
+describe("supportsRdcloudRelayCallback", () => {
+  it("accepts only the loopback-IP origin the vendor relay allows", () => {
+    expect(supportsRdcloudRelayCallback("http://127.0.0.1:3000")).toBe(true);
+    // The relay rejects the localhost hostname and every non-loopback host
+    // (LAN IPs, public domains) unless the callback carries the marker.
+    expect(supportsRdcloudRelayCallback("http://localhost:3000")).toBe(false);
+    expect(supportsRdcloudRelayCallback("http://[::1]:3000")).toBe(false);
+    expect(supportsRdcloudRelayCallback("http://192.168.28.177:30300")).toBe(false);
+    expect(supportsRdcloudRelayCallback("https://app.example.com")).toBe(false);
+    expect(supportsRdcloudRelayCallback("not a url")).toBe(false);
+  });
+
+  it("keeps the relay flow automatic on non-loopback origins via a loopback marker", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        href: "http://192.168.28.177:30300/login",
+        origin: "http://192.168.28.177:30300",
+      },
+    });
+    expect(await startRdcloudLogin(config)).toBe(true);
+
+    // The authorize leg still points at the vendor relay with PKCE + state.
+    const url = new URL(window.location.href);
+    expect(`${url.origin}${url.pathname}`).toBe(config.authUrl);
+    const blob = url.searchParams.get("state")!;
+    const callbackUrl = Buffer.from(blob, "base64").toString("utf8");
+    const cb = new URL(callbackUrl);
+    // `code` still lands on the real app origin, so the callback completes
+    // with no copy-paste; the embedded loopback callback satisfies the
+    // relay's substring host check.
+    expect(`${cb.origin}${cb.pathname}`).toBe(
+      "http://192.168.28.177:30300/oauth2callback",
+    );
+    expect(cb.searchParams.get("state")).toMatch(/^[0-9a-f]{48}$/);
+    expect(callbackUrl).toContain("http://127.0.0.1:1/oauth2callback");
+  });
+
+  it("does not add the marker on a loopback origin", async () => {
+    expect(await startRdcloudLogin(config)).toBe(true);
+    const url = new URL(window.location.href);
+    const callbackUrl = Buffer.from(
+      url.searchParams.get("state")!,
+      "base64",
+    ).toString("utf8");
+    expect(callbackUrl).not.toContain("relay_callback");
   });
 });

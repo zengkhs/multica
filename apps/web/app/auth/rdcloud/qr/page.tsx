@@ -3,7 +3,7 @@
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
-import { useAuthStore } from "@multica/core/auth";
+import { useAuthStore, sanitizeNextUrl } from "@multica/core/auth";
 import { api } from "@multica/core/api";
 import { workspaceKeys } from "@multica/core/workspace/queries";
 import { paths, resolvePostAuthDestination } from "@multica/core/paths";
@@ -32,6 +32,9 @@ function RdcloudQR() {
   const loginWithRdcloud = useAuthStore((s) => s.loginWithRdcloud);
   const loginId = searchParams.get("login_id") ?? "";
   const authorizeUrl = searchParams.get("authorize_url") ?? "";
+  // Optional post-login destination (e.g. the expired-session banner sends
+  // the page the user was on); sanitized the same way as the OAuth callback.
+  const nextUrl = sanitizeNextUrl(searchParams.get("next"));
   const [code, setCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [polling, setPolling] = useState(false);
@@ -52,7 +55,8 @@ function RdcloudQR() {
         const wsList = await api.listWorkspaces();
         qc.setQueryData(workspaceKeys.list(), wsList);
         router.push(
-          resolvePostAuthDestination(wsList, user.onboarded_at != null),
+          nextUrl ??
+            resolvePostAuthDestination(wsList, user.onboarded_at != null),
         );
       } catch (err) {
         setError(
@@ -62,7 +66,7 @@ function RdcloudQR() {
         );
       }
     },
-    [loginWithRdcloud, router, qc, t],
+    [loginWithRdcloud, router, qc, t, nextUrl],
   );
 
   // A session created earlier may already hold a submitted code (e.g. the
