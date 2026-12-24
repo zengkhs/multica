@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/integrations/vcs"
 	"github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -35,7 +36,22 @@ import (
 const (
 	srdcloudIngressRepoQuery       = "repo"
 	srdcloudIngressConnectionQuery = "connection"
+
+	// Bounds the fan-out of one batch to srdcloud autopilot triggers. Beyond
+	// this the sender gets a 503 and retries; per-(trigger, source|id) dedupe
+	// makes the retry idempotent for deliveries already stored.
+	maxSrdcloudIngressAutopilotTriggers   = 100
+	maxSrdcloudIngressAutopilotDeliveries = 20_000
 )
+
+// srdcloudIngressAutopilotTrigger is the minimal trigger row needed to fan a
+// message-center event out to an autopilot. The delivery worker re-loads the
+// trigger and its autopilot to evaluate event_filters and active status.
+type srdcloudIngressAutopilotTrigger struct {
+	ID                   pgtype.UUID
+	AutopilotID          pgtype.UUID
+	AutopilotWorkspaceID pgtype.UUID
+}
 
 type srdcloudIngressTarget struct {
 	Conn  db.VcsConnection
@@ -157,6 +173,63 @@ func (h *Handler) loadSrdcloudIngressTargets(ctx context.Context) ([]srdcloudIng
 	return out, rows.Err()
 }
 
+// loadSrdcloudIngressAutopilotTriggers returns every active srdcloud webhook
+// trigger in the deployment. One message-center subscription can then drive
+// both VCS mirroring and all srdcloud autopilots without exposing per-trigger
+// tokens or requiring a second subscription.
+func (h *Handler) loadSrdcloudIngressAutopilotTriggers(ctx context.Context) ([]srdcloudIngressAutopilotTrigger, error) {
+	rows, err := h.DB.Query(ctx, `
+		SELECT t.id, t.autopilot_id, a.workspace_id
+		FROM autopilot_trigger t
+		JOIN autopilot a ON a.id = t.autopilot_id
+		WHERE t.kind = 'webhook'
+		  AND t.provider = 'srdcloud'
+		  AND t.enabled = true
+		  AND a.status = 'active'
+		ORDER BY t.created_at ASC
+		LIMIT $1`, maxSrdcloudIngressAutopilotTriggers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []srdcloudIngressAutopilotTrigger
+	for rows.Next() {
+		var trg srdcloudIngressAutopilotTrigger
+		if err := rows.Scan(&trg.ID, &trg.AutopilotID, &trg.AutopilotWorkspaceID); err != nil {
+			return nil, err
+		}
+		out = append(out, trg)
+	}
+	return out, rows.Err()
+}
+
+// srdcloudIngressDeliveryInput builds the queued delivery for one
+// (trigger, event) pair. It mirrors HandleSrdcloudWebhook's dedupe contract
+// (source|id) and stores the single raw CloudEvent as raw_body so the worker
+// normalizes its `type` as the envelope event and evaluates event_filters
+// against the whole CloudEvent object.
+func srdcloudIngressDeliveryInput(
+	trg srdcloudIngressAutopilotTrigger,
+	ev vcs.CloudEvent,
+	raw json.RawMessage,
+	contentType string,
+	headers []byte,
+) persistDeliveryInput {
+	return persistDeliveryInput{
+		WorkspaceID:     trg.AutopilotWorkspaceID,
+		AutopilotID:     trg.AutopilotID,
+		TriggerID:       trg.ID,
+		Provider:        "srdcloud",
+		Event:           ev.Type,
+		DedupeKey:       ev.Source + "|" + ev.ID,
+		DedupeSource:    "cloudevents-source-id",
+		SignatureStatus: sigStatusNotRequired,
+		ContentType:     contentType,
+		RawBody:         raw,
+		SelectedHeaders: headers,
+	}
+}
+
 // routeSrdcloudIngressEvents resolves which targets each event should be
 // delivered to. A pinned subscription URL marker wins over per-event keys.
 func routeSrdcloudIngressEvents(targets []srdcloudIngressTarget, pinnedRepo, pinnedConnID string, events []json.RawMessage, normalized []vcs.CloudEvent) map[int][]srdcloudIngressTarget {
@@ -241,22 +314,55 @@ func (h *Handler) HandleSrdcloudGlobalIngress(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	targets, err := h.loadSrdcloudIngressTargets(r.Context())
+	// One subscription serves both VCS mirroring and srdcloud autopilots. Load
+	// the autopilot triggers first so a deployment with no VCS connections
+	// still fans events out to them.
+	triggers, err := h.loadSrdcloudIngressAutopilotTriggers(r.Context())
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeJSON(w, http.StatusOK, map[string]any{"status": "accepted", "accepted": 0})
-			return
-		}
+		slog.ErrorContext(r.Context(), "srdcloud ingress: load autopilot triggers failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve autopilot triggers")
+		return
+	}
+	targets, err := h.loadSrdcloudIngressTargets(r.Context())
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		slog.ErrorContext(r.Context(), "srdcloud ingress: load targets failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to resolve subscriptions")
 		return
 	}
 	routes := routeSrdcloudIngressEvents(targets, pinnedRepo, pinnedConn, batch, normalized)
 
+	contentType := r.Header.Get("Content-Type")
+	if i := strings.Index(contentType, ";"); i >= 0 {
+		contentType = strings.TrimSpace(contentType[:i])
+	}
+	selectedHeaders := selectedHeadersJSON(r.Header)
+
 	lookupCtx, cancel := context.WithTimeout(r.Context(), vcsWebhookLookupBudget)
 	defer cancel()
 	accepted := 0
+	autopilotDeliveries := 0
 	for i, ev := range normalized {
+		// Persist one delivery per active srdcloud trigger. Dedupe is
+		// (trigger_id, source|id), so 5xx retries from the message center
+		// never fire the same autopilot twice for one event.
+		for _, trg := range triggers {
+			if autopilotDeliveries >= maxSrdcloudIngressAutopilotDeliveries {
+				slog.WarnContext(r.Context(), "srdcloud ingress: autopilot delivery budget exceeded",
+					"events", len(batch), "triggers", len(triggers))
+				writeError(w, http.StatusServiceUnavailable, "temporarily overloaded")
+				return
+			}
+			_, _, err := h.persistInboundDelivery(r, srdcloudIngressDeliveryInput(
+				trg, ev, batch[i], contentType, selectedHeaders,
+			))
+			if err != nil {
+				slog.ErrorContext(r.Context(), "srdcloud ingress: persist autopilot delivery failed",
+					"error", err, "trigger_id", uuidToString(trg.ID), "event_index", i)
+				writeError(w, http.StatusServiceUnavailable, "temporarily overloaded")
+				return
+			}
+			autopilotDeliveries++
+		}
 		for _, target := range routes[i] {
 			conn := target.Conn
 			switch {
@@ -274,8 +380,15 @@ func (h *Handler) HandleSrdcloudGlobalIngress(w http.ResponseWriter, r *http.Req
 			}
 		}
 	}
-	if accepted == 0 {
+	if autopilotDeliveries > 0 && h.WebhookDeliveryWorker != nil {
+		h.WebhookDeliveryWorker.Notify()
+	}
+	if accepted == 0 && autopilotDeliveries == 0 {
 		slog.WarnContext(r.Context(), "srdcloud ingress: no matching connection", "events", len(batch))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "accepted", "accepted": accepted})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":               "accepted",
+		"accepted":             accepted,
+		"autopilot_deliveries": autopilotDeliveries,
+	})
 }

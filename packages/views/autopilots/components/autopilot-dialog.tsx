@@ -195,6 +195,9 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
     return "schedule";
   })();
   const [triggerKind, setTriggerKind] = useState<"schedule" | "webhook">(initialKind);
+  // Provider is chosen only at webhook-trigger creation: the server accepts it
+  // on POST /triggers and does not allow changing it afterwards.
+  const [webhookProvider, setWebhookProvider] = useState<"generic" | "srdcloud">("generic");
 
   // Event filters are edited in one place, the per-webhook dialog. The webhook
   // panel (rendered when the first trigger is a webhook) reads them back and
@@ -335,6 +338,7 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
             webhookTrigger = await createTrigger.mutateAsync({
               autopilotId: autopilot.id,
               kind: "webhook",
+              ...(webhookProvider === "srdcloud" ? { provider: "srdcloud" } : {}),
             });
           } else {
             await createTrigger.mutateAsync({
@@ -668,6 +672,8 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
                 autopilotId={isCreate ? null : props.autopilotId}
                 webhook={existingWebhook}
                 webhookCount={webhookTriggerCount}
+                provider={webhookProvider}
+                onProviderChange={setWebhookProvider}
               />
             )}
           </aside>
@@ -1028,12 +1034,16 @@ function WebhookSection({
   autopilotId,
   webhook,
   webhookCount,
+  provider,
+  onProviderChange,
 }: {
   // Null while creating: there is no webhook to filter until the autopilot
   // exists, and its row on the detail page then offers the editor.
   autopilotId: string | null;
   webhook: AutopilotTrigger | null;
   webhookCount: number;
+  provider: "generic" | "srdcloud";
+  onProviderChange: (provider: "generic" | "srdcloud") => void;
 }) {
   const { t } = useT("autopilots");
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -1048,6 +1058,28 @@ function WebhookSection({
             : t(($) => $.dialog.webhook_help_edit)}
         </p>
       </div>
+      {isCreate ? (
+        <div className="space-y-1.5">
+          <SectionLabel>{t(($) => $.dialog.section_webhook_provider)}</SectionLabel>
+          <SegmentedToggle
+            value={provider}
+            onChange={onProviderChange}
+            options={[
+              ["generic", t(($) => $.dialog.webhook_provider_generic)],
+              ["srdcloud", t(($) => $.dialog.webhook_provider_srdcloud)],
+            ]}
+          />
+          {provider === "srdcloud" && (
+            <p className="text-micro text-muted-foreground">
+              {t(($) => $.dialog.webhook_provider_srdcloud_hint)}
+            </p>
+          )}
+        </div>
+      ) : webhook?.provider === "srdcloud" ? (
+        <p className="text-micro text-muted-foreground">
+          {t(($) => $.dialog.webhook_provider_srdcloud)}
+        </p>
+      ) : null}
       {webhookCount >= 2 ? (
         <div className="rounded-md border border-dashed p-3">
           <p className="text-caption text-muted-foreground">

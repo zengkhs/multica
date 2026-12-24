@@ -14,6 +14,7 @@ import { renderWithI18n } from "../../test/i18n";
 // configured". The panel now states what is true (no schedule) and asks for the
 // schedule to be added explicitly; adding one writes it, default or not.
 
+const mockCreateAutopilot = vi.hoisted(() => vi.fn());
 const mockUpdateAutopilot = vi.hoisted(() => vi.fn());
 const mockCreateTrigger = vi.hoisted(() => vi.fn());
 const mockUpdateTrigger = vi.hoisted(() => vi.fn());
@@ -56,7 +57,7 @@ vi.mock("@multica/core/autopilots/queries", () => ({
 }));
 
 vi.mock("@multica/core/autopilots/mutations", () => ({
-  useCreateAutopilot: () => ({ mutateAsync: vi.fn() }),
+  useCreateAutopilot: () => ({ mutateAsync: mockCreateAutopilot }),
   useCreateAutopilotTrigger: () => ({ mutateAsync: mockCreateTrigger }),
   useUpdateAutopilot: () => ({ mutateAsync: mockUpdateAutopilot }),
   useUpdateAutopilotTrigger: () => ({ mutateAsync: mockUpdateTrigger }),
@@ -108,6 +109,7 @@ vi.mock("./pickers/timezone-picker", () => ({
   TimezonePicker: ({ value }: { value: string }) => <div data-testid="timezone-picker">{value}</div>,
 }));
 
+import { ApiClient, setApiInstance } from "@multica/core/api";
 import { AutopilotDialog } from "./autopilot-dialog";
 
 const AUTOPILOT_ID = "ap-1";
@@ -394,5 +396,50 @@ describe("AutopilotDialog webhook section", () => {
     // Other fields still save; the webhooks are left to their rows.
     await waitFor(() => expect(mockUpdateAutopilot).toHaveBeenCalledTimes(1));
     expect(mockUpdateTrigger).not.toHaveBeenCalled();
+  });
+});
+
+describe("AutopilotDialog webhook event source", () => {
+  beforeEach(() => {
+    setApiInstance(new ApiClient(""));
+    mockCreateAutopilot.mockReset().mockResolvedValue({ id: AUTOPILOT_ID });
+    mockCreateTrigger.mockReset().mockResolvedValue({ id: "trg-new" });
+  });
+
+  it("creates an srdcloud webhook trigger when SRD Cloud events is selected", async () => {
+    const user = userEvent.setup();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithI18n(
+      <QueryClientProvider client={qc}>
+        <AutopilotDialog
+          mode="create"
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            title: "Srdcloud listener",
+            assignee_type: "agent",
+            assignee_id: "agent-1",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    await user.type(screen.getByLabelText("title"), "Srdcloud listener");
+    await user.click(screen.getByRole("button", { name: "Webhook" }));
+    expect(screen.getByText("Event source")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "SRD Cloud events" }));
+    expect(
+      screen.getByText(/Receives SRD Cloud CloudEvents batches/),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Create autopilot" }));
+
+    await waitFor(() =>
+      expect(mockCreateTrigger).toHaveBeenCalledWith({
+        autopilotId: AUTOPILOT_ID,
+        kind: "webhook",
+        provider: "srdcloud",
+      }),
+    );
   });
 });

@@ -118,6 +118,11 @@ function EditWebhookTriggerDialogBody({
       <DialogContent className="sm:max-w-lg">
         <DialogTitle>{t(($) => $.edit_webhook_dialog.title)}</DialogTitle>
         <div className="min-w-0 space-y-4 pt-2">
+          {trigger.provider === "srdcloud" && (
+            <p className="text-micro text-muted-foreground">
+              {t(($) => $.dialog.webhook_provider_srdcloud_filter_hint)}
+            </p>
+          )}
           <WebhookEventFilterSection drafts={drafts} onChange={setDrafts} showErrors={showErrors} />
 
           <div>

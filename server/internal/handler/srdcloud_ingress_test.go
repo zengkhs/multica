@@ -229,6 +229,95 @@ func TestSrdcloudGlobalIngress_RoutesByRepo(t *testing.T) {
 	}
 }
 
+func TestSrdcloudIngressDeliveryInput(t *testing.T) {
+	trg := srdcloudIngressAutopilotTrigger{
+		ID:                   pgtype.UUID{Bytes: uuid.MustParse("11111111-1111-1111-1111-111111111111"), Valid: true},
+		AutopilotID:          pgtype.UUID{Bytes: uuid.MustParse("22222222-2222-2222-2222-222222222222"), Valid: true},
+		AutopilotWorkspaceID: pgtype.UUID{Bytes: uuid.MustParse("33333333-3333-3333-3333-333333333333"), Valid: true},
+	}
+	raw := json.RawMessage(`{"specversion":"1.0","id":"evt-1","source":"dimSrdProjectInfo","type":"dbz.data.sync","data":{"op":"c"}}`)
+	got := srdcloudIngressDeliveryInput(
+		trg,
+		vcs.CloudEvent{ID: "evt-1", Source: "dimSrdProjectInfo", Type: "dbz.data.sync"},
+		raw,
+		"application/cloudevents-batch+json",
+		[]byte(`{}`),
+	)
+	if uuidToString(got.WorkspaceID) != "33333333-3333-3333-3333-333333333333" ||
+		uuidToString(got.AutopilotID) != "22222222-2222-2222-2222-222222222222" ||
+		uuidToString(got.TriggerID) != "11111111-1111-1111-1111-111111111111" {
+		t.Fatalf("target ids = %+v", got)
+	}
+	if got.Provider != "srdcloud" || got.Event != "dbz.data.sync" ||
+		got.DedupeKey != "dimSrdProjectInfo|evt-1" || got.DedupeSource != "cloudevents-source-id" ||
+		got.SignatureStatus != sigStatusNotRequired || got.ContentType != "application/cloudevents-batch+json" ||
+		string(got.RawBody) != string(raw) {
+		t.Fatalf("delivery input = %+v", got)
+	}
+}
+
+// One shared subscription must fan out to active srdcloud autopilot triggers
+// even when the event carries no repository for VCS mirroring, and retries of
+// the same CloudEvent must dedupe per trigger.
+func TestSrdcloudGlobalIngress_FansOutToAutopilotTriggers(t *testing.T) {
+	ctx := context.Background()
+	wsID := dbfx.Workspace(t, "Srdcloud Ingress Autopilot", "srdcloud-ingress-autopilot", nil)
+	agentID := dbfx.Agent(t, "Srdcloud Ingress Agent", testRuntimeID, testutil.Cols{"workspace_id": wsID})
+	apID := dbfx.Insert(t, "autopilot", testutil.Cols{
+		"workspace_id":    wsID,
+		"title":           "Srdcloud Ingress Autopilot",
+		"assignee_type":   "agent",
+		"assignee_id":     agentID,
+		"status":          "active",
+		"execution_mode":  "run_only",
+		"created_by_type": "member",
+		"created_by_id":   testUserID,
+	})
+	triggerID := dbfx.Insert(t, "autopilot_trigger", testutil.Cols{
+		"autopilot_id":  apID,
+		"kind":          "webhook",
+		"enabled":       true,
+		"provider":      "srdcloud",
+		"event_filters": testutil.Raw(`'[{"event":"dbz.data.sync"}]'::jsonb`),
+	})
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM autopilot_trigger WHERE id = $1`, triggerID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM autopilot WHERE id = $1`, apID)
+	})
+
+	batch := []map[string]any{{
+		"specversion": "1.0",
+		"id":          "evt-fanout-1",
+		"source":      "dimSrdProjectInfo",
+		"type":        "dbz.data.sync",
+		"data":        map[string]any{"op": "c", "after": map[string]any{"id": 1}},
+	}}
+	body := mustMarshal(t, batch)
+	for attempt := 1; attempt <= 2; attempt++ {
+		w := postSrdcloudGlobalIngress(t, "/api/webhooks/srdcloud/ingress", body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("attempt %d status = %d, body = %s", attempt, w.Code, w.Body.String())
+		}
+		resp := decodeSrdcloudResponse(t, w)
+		if resp["autopilot_deliveries"] != float64(1) {
+			t.Fatalf("attempt %d response = %#v, want autopilot_deliveries=1", attempt, resp)
+		}
+	}
+
+	var deliveries int
+	var dedupeKey, event string
+	if err := testPool.QueryRow(ctx, `
+		SELECT count(*), min(dedupe_key), min(event)
+		FROM webhook_delivery
+		WHERE trigger_id = $1::uuid
+	`, triggerID).Scan(&deliveries, &dedupeKey, &event); err != nil {
+		t.Fatalf("query deliveries: %v", err)
+	}
+	if deliveries != 1 || dedupeKey != "dimSrdProjectInfo|evt-fanout-1" || event != "dbz.data.sync" {
+		t.Fatalf("deliveries = %d, dedupe_key = %q, event = %q", deliveries, dedupeKey, event)
+	}
+}
+
 func containsAny(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if bytes.Contains([]byte(s), []byte(sub)) {

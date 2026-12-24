@@ -400,6 +400,7 @@ export type {
   AutopilotCollaboratorsResponse,
   AutopilotTrigger,
   AutopilotTriggerKind,
+  AutopilotWebhookProvider,
   AutopilotRun,
   AutopilotRunStatus,
   AutopilotRunSource,

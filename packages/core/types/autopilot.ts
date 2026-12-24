@@ -9,6 +9,7 @@ export type AutopilotExecutionMode = "create_issue" | "run_only";
 export type AutopilotAssigneeType = "agent" | "squad";
 
 export type AutopilotTriggerKind = "schedule" | "webhook" | "api";
+export type AutopilotWebhookProvider = "generic" | "github" | "srdcloud";
 
 // `skipped` is emitted by the backend pre-flight admission check
 // (assignee runtime offline at dispatch time, MUL-1899). The frontend MUST
@@ -112,9 +113,12 @@ export interface AutopilotTrigger {
   timezone: string | null;
   next_run_at: string | null;
   webhook_token: string | null;
-  // webhook_path is computed server-side from webhook_token (always
-  // "/api/webhooks/autopilots/{token}"). Optional so older servers can be
-  // talked to gracefully.
+  // Webhook ingress provider. `srdcloud` uses the CloudEvents batch route
+  // /api/webhooks/srdcloud/{token}; absence means `generic` (older servers).
+  provider?: AutopilotWebhookProvider;
+  // webhook_path is computed server-side from webhook_token and provider
+  // ("/api/webhooks/autopilots/{token}" or "/api/webhooks/srdcloud/{token}").
+  // Optional so older servers can be talked to gracefully.
   webhook_path?: string | null;
   // webhook_url is only present when MULTICA_PUBLIC_URL is configured
   // server-side. Clients fall back to composing from getBaseUrl/origin +
@@ -199,6 +203,8 @@ export interface UpdateAutopilotRequest {
 
 export interface CreateAutopilotTriggerRequest {
   kind: AutopilotTriggerKind;
+  // Only valid for webhook triggers. Omitted defaults to `generic`.
+  provider?: AutopilotWebhookProvider;
   cron_expression?: string;
   timezone?: string;
   label?: string;
