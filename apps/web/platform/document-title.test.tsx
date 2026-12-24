@@ -48,16 +48,16 @@ beforeEach(() => {
 describe("formatDocumentTitle", () => {
   it("puts the page name in front of the product name", () => {
     expect(formatDocumentTitle("MUL-123: Fix login")).toBe(
-      "MUL-123: Fix login | Multica",
+      "MUL-123: Fix login | Agent 工作台",
     );
   });
 
   it("normalizes HTML ASCII whitespace before clipping the page name", () => {
     expect(formatDocumentTitle("  Chat\t\n\f\r  question  ")).toBe(
-      "Chat question | Multica",
+      "Chat question | Agent 工作台",
     );
     expect(formatDocumentTitle(`Chat${"\n".repeat(MAX_PAGE_TITLE_LENGTH)}question`)).toBe(
-      "Chat question | Multica",
+      "Chat question | Agent 工作台",
     );
   });
 
@@ -70,7 +70,7 @@ describe("formatDocumentTitle", () => {
 
   it("preserves non-ASCII spaces within the page name", () => {
     expect(formatDocumentTitle("Chat\u00a0\u2003question")).toBe(
-      "Chat\u00a0\u2003question | Multica",
+      "Chat\u00a0\u2003question | Agent 工作台",
     );
   });
 
@@ -86,14 +86,14 @@ describe("formatDocumentTitle", () => {
     const formatted = formatDocumentTitle(title);
 
     expect(formatted.startsWith("MUL-123: long")).toBe(true);
-    expect(formatted.endsWith("… | Multica")).toBe(true);
+    expect(formatted.endsWith("… | Agent 工作台")).toBe(true);
     // Ellipsis replaces the clipped remainder, and no trailing space survives.
     expect(formatted).not.toContain(" … ");
   });
 
   it("clips on code points so an emoji is never cut in half", () => {
     const formatted = formatDocumentTitle("🎯".repeat(MAX_PAGE_TITLE_LENGTH + 10));
-    const pageTitle = formatted.slice(0, formatted.indexOf(" | Multica"));
+    const pageTitle = formatted.slice(0, formatted.indexOf(" | Agent 工作台"));
 
     expect(Array.from(pageTitle)).toHaveLength(MAX_PAGE_TITLE_LENGTH + 1);
     expect(pageTitle).not.toContain("�");
@@ -102,7 +102,7 @@ describe("formatDocumentTitle", () => {
 
   it("leaves a title at the limit untouched", () => {
     const exact = "x".repeat(MAX_PAGE_TITLE_LENGTH);
-    expect(formatDocumentTitle(exact)).toBe(`${exact} | Multica`);
+    expect(formatDocumentTitle(exact)).toBe(`${exact} | Agent 工作台`);
   });
 });
 
@@ -146,13 +146,13 @@ describe("WorkspaceDocumentTitle", () => {
     render(<WorkspaceDocumentTitle />);
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(document.title).toBe("Example Agent | Multica");
+    expect(document.title).toBe("Example Agent | Agent 工作台");
     expect(chromium.writes).toBe(1);
 
     // An external write is still undone, once.
     document.title = SITE_TITLE;
     await waitFor(() => {
-      expect(document.title).toBe("Example Agent | Multica");
+      expect(document.title).toBe("Example Agent | Agent 工作台");
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(chromium.writes).toBe(3);
@@ -164,7 +164,7 @@ describe("WorkspaceDocumentTitle", () => {
 
     render(<WorkspaceDocumentTitle />);
 
-    expect(document.title).toBe("MUL-123: Fix login | Multica");
+    expect(document.title).toBe("MUL-123: Fix login | Agent 工作台");
   });
 
   it("resolves against the full URL so a container's selection titles the tab", () => {
@@ -174,7 +174,7 @@ describe("WorkspaceDocumentTitle", () => {
     render(<WorkspaceDocumentTitle />);
 
     expect(presentation.urls).toContain("/acme/inbox?issue=abc&view=archived");
-    expect(document.title).toBe("MUL-9: Ping | Multica");
+    expect(document.title).toBe("MUL-9: Ping | Agent 工作台");
   });
 
   it("keeps the site title on an unrecognized route", () => {
@@ -191,7 +191,7 @@ describe("WorkspaceDocumentTitle", () => {
     presentation.title = "Website redesign";
 
     const view = render(<WorkspaceDocumentTitle />);
-    expect(document.title).toBe("Website redesign | Multica");
+    expect(document.title).toBe("Website redesign | Agent 工作台");
 
     view.unmount();
     expect(document.title).toBe(SITE_TITLE);
@@ -201,7 +201,7 @@ describe("WorkspaceDocumentTitle", () => {
     open("/acme/inbox");
     presentation.title = "Inbox";
     const view = render(<WorkspaceDocumentTitle />);
-    expect(document.title).toBe("Inbox | Multica");
+    expect(document.title).toBe("Inbox | Agent 工作台");
 
     // A route change re-renders the target's metadata, resetting the title to
     // the root default before our effect gets to run again.
@@ -209,7 +209,7 @@ describe("WorkspaceDocumentTitle", () => {
     open("/acme/inbox", "view=archived");
     view.rerender(<WorkspaceDocumentTitle />);
 
-    expect(document.title).toBe("Inbox | Multica");
+    expect(document.title).toBe("Inbox | Agent 工作台");
   });
   it("restores the workspace title when route metadata overwrites it", async () => {
     open("/acme/issues/MUL-123");
@@ -219,20 +219,20 @@ describe("WorkspaceDocumentTitle", () => {
     document.title = SITE_TITLE;
 
     await waitFor(() => {
-      expect(document.title).toBe("MUL-123: Fix login | Multica");
+      expect(document.title).toBe("MUL-123: Fix login | Agent 工作台");
     });
   });
   it("updates when navigating from one issue to another", () => {
     open("/acme/issues/HIBE-63");
     presentation.title = "HIBE-63: First issue";
     const view = render(<WorkspaceDocumentTitle />);
-    expect(document.title).toBe("HIBE-63: First issue | Multica");
+    expect(document.title).toBe("HIBE-63: First issue | Agent 工作台");
 
     open("/acme/issues/HIBE-64");
     presentation.title = "HIBE-64: Second issue";
     view.rerender(<WorkspaceDocumentTitle />);
 
-    expect(document.title).toBe("HIBE-64: Second issue | Multica");
+    expect(document.title).toBe("HIBE-64: Second issue | Agent 工作台");
   });
 
   it("restores the latest issue after metadata overwrites a later navigation", async () => {
@@ -246,7 +246,7 @@ describe("WorkspaceDocumentTitle", () => {
     document.title = SITE_TITLE;
 
     await waitFor(() => {
-      expect(document.title).toBe("HIBE-64: Second issue | Multica");
+      expect(document.title).toBe("HIBE-64: Second issue | Agent 工作台");
     });
   });
 });

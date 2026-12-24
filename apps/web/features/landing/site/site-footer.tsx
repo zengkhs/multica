@@ -1,68 +1,41 @@
 "use client";
 
-import { useMemo } from "react";
 import Link from "@/features/landing/components/landing-link";
 import { Globe } from "@multica/ui/icons";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@multica/ui/components/ui/select";
 import { cn } from "@multica/ui/lib/utils";
 import { docsHrefForLocale, localeLabels, locales, useLocale, type Locale } from "../i18n";
-import {
-  DiscordMark,
-  GitHubMark,
-  XMark,
-  discordUrl,
-  githubUrl,
-  twitterUrl,
-} from "../components/shared";
-import { MulticaWordmark } from "@multica/ui/components/common/multica-wordmark";
-import { FooterWordmark } from "./footer-wordmark";
+import { BrandWordmark } from "./brand";
 import { Container, SiteTextLink, focusRing } from "./primitives";
-import { buildFooterGroups } from "./sitemap";
-
-const SOCIAL_LINKS = [
-  { label: "GitHub", href: githubUrl, Mark: GitHubMark },
-  { label: "Discord", href: discordUrl, Mark: DiscordMark },
-  { label: "X", href: twitterUrl, Mark: XMark },
-];
 
 const LANGUAGE_ITEMS: { value: Locale; label: string }[] = locales.map((value) => ({ value, label: localeLabels[value] }));
-
-/** One column per group on wide screens, so a short footer doesn't leave empty columns. */
-const WIDE_COLUMNS: Record<number, string> = { 3: "lg:grid-cols-3", 4: "lg:grid-cols-4" };
 
 export function SiteFooter() {
   const { locale, setLocale, t } = useLocale();
   const labels = t.site.footer;
-  const groups = useMemo(() => buildFooterGroups(docsHrefForLocale(locale), t.site.nav), [locale, t]);
+  const docsHref = docsHrefForLocale(locale);
+
+  const groups = [
+    {
+      title: t.site.nav.resources,
+      links: [
+        { label: t.site.nav.documentation, href: docsHref, external: true },
+        { label: t.site.nav.download, href: "/download" },
+        { label: t.site.nav.changelog, href: "/changelog" },
+      ],
+    },
+  ];
 
   return (
     <footer className="border-t border-site-rule bg-site-canvas text-site-ink">
-      <Container className="grid gap-site-block pt-site-section lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)] lg:gap-16">
+      <Container className="grid gap-site-block pt-site-section lg:grid-cols-[minmax(0,1fr)_auto] lg:justify-between lg:gap-16">
         <div>
           <Link href="/" aria-label={t.site.header.home} className={cn("inline-flex items-center rounded-sm", focusRing)}>
-              <MulticaWordmark aria-hidden className="h-6 text-site-ink" />
+            <BrandWordmark />
           </Link>
-          <p className="mt-4 max-w-[18rem] text-site-small text-site-muted">
+          <p className="mt-4 max-w-[20rem] text-site-small text-site-muted">
             {labels.tagline}
           </p>
-          <ul className="mt-6 flex items-center gap-1">
-            {SOCIAL_LINKS.map(({ label, href, Mark }) => (
-              <li key={label}>
-                <Link
-                  href={href}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={label}
-                  className={cn(
-                    "inline-flex size-8 items-center justify-center rounded-site-control text-site-muted transition-colors hover:bg-site-hover hover:text-site-ink",
-                    focusRing,
-                  )}
-                >
-                  <Mark className="size-4" />
-                </Link>
-              </li>
-            ))}
-          </ul>
           <Select
             items={LANGUAGE_ITEMS}
             value={locale}
@@ -95,7 +68,7 @@ export function SiteFooter() {
 
         <nav
           aria-label={labels.navigation}
-          className={cn("grid grid-cols-2 gap-x-4 gap-y-site-block sm:grid-cols-3", WIDE_COLUMNS[groups.length] ?? "lg:grid-cols-5")}
+          className="flex flex-col"
         >
           {groups.map((group) => (
             <div key={group.title}>
@@ -117,8 +90,6 @@ export function SiteFooter() {
           ))}
         </nav>
       </Container>
-
-      <FooterWordmark className="pt-site-section" label={labels.starTurns} locale={locale} />
     </footer>
   );
 }

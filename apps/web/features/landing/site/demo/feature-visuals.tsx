@@ -5,7 +5,6 @@ import {
   ArrowUp,
   BookOpenText,
   ChevronDown,
-  Cloud,
   CornerDownRight,
   Hash,
   Laptop,
@@ -17,7 +16,7 @@ import {
   type IconComponent,
 } from "@multica/ui/icons";
 import { cn } from "@multica/ui/lib/utils";
-import { MulticaIcon } from "@multica/ui/components/common/multica-icon";
+import { BrandMark } from "../brand";
 import { StatusIcon } from "@multica/views/issues/components/status-icon";
 import { useLocale } from "../../i18n";
 import type { Status } from "./hero-board";
@@ -107,7 +106,6 @@ export function RuntimesVisual() {
     { name: "build-02", icon: Server, detail: copy.server, tools: ["Antigravity", "Claude Code", "Codex"], fresh: true },
     { name: copy.laptop, icon: Laptop, detail: copy.thisDevice, tools: ["Antigravity", "Cursor"] },
   ];
-  const cloud: Runtime[] = [{ name: "Multica Cloud", icon: Cloud, detail: copy.sandboxes, tools: ["Antigravity", "Claude Code", "Codex"] }];
   return (
     <Screen active="team">
       <PageHeader icon={Server} title={copy.title} filter={false}>
@@ -116,10 +114,6 @@ export function RuntimesVisual() {
       <div className={LIST}>
         <ListGroup title={copy.machines} count={machines.length} />
         {machines.map((runtime) => (
-          <RuntimeRow key={runtime.name} runtime={runtime} />
-        ))}
-        <ListGroup title={copy.cloud} count={cloud.length} />
-        {cloud.map((runtime) => (
           <RuntimeRow key={runtime.name} runtime={runtime} />
         ))}
       </div>
@@ -297,9 +291,9 @@ export function ChatVisual() {
             <p className="px-1.5 pb-1 text-micro">{copy.apps}</p>
             <p className="flex items-center gap-1.5 rounded-md px-1.5 py-1">
               <span className="flex size-3.5 shrink-0 items-center justify-center rounded-sm bg-white text-[#3f0e40]">
-                <MulticaIcon className="size-2.5" />
+                <BrandMark className="size-2.5" />
               </span>
-              Multica
+              工作台
             </p>
           </div>
         </div>
@@ -318,7 +312,7 @@ export function ChatVisual() {
               {copy.reply}
               <div className="mt-1.5 border-l-4 border-border pl-2.5">
                 <p className="flex items-center gap-1 text-micro text-muted-foreground">
-                  <MulticaIcon className="size-2.5" /> Multica
+                  <BrandMark className="size-2.5" /> 工作台
                 </p>
                 <p className="mt-0.5 truncate font-bold text-[#1264a3]">ACM-151 {copy.issue}</p>
                 <p className="mt-0.5 flex items-center gap-1.5 text-caption text-muted-foreground">

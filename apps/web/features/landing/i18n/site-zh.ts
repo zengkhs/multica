@@ -5,11 +5,11 @@ export const zhSiteCopy: Pick<LandingDict, "site" | "home" | "demo" | "meta"> = 
   demo: zhDemoCopy,
   meta: {
     home: {
-      title: "Multica — 研发团队的 Agent 工作台",
+      title: "研发云 Agent 工作台 — 自托管部署",
       description:
-        "面向研发团队的 Agent 工作台。将 Antigravity、Claude Code、Codex 等 Coding Agent 接入同一张共享看板，后台持续跑开发、Review 与定时巡检，人工把关每一次交付。",
-      ogTitle: "Multica — 研发团队的 Agent 工作台",
-      ogDescription: "把团队和现有的 Coding Agent 放进同一张共享看板，支持云端与自部署。",
+        "自托管的研发团队 Agent 工作台。部署在自有服务器或内网环境，接入 Antigravity、Claude Code、Codex 等编码工具，任务与代码全程留在自己的基础设施里。",
+      ogTitle: "研发云 Agent 工作台 — 自托管部署",
+      ogDescription: "部署在自有服务器，接入团队现有编码 Agent，数据与运行记录全部留在内网。",
     },
     about: {
       title: "关于我们",
@@ -84,24 +84,24 @@ export const zhSiteCopy: Pick<LandingDict, "site" | "home" | "demo" | "meta"> = 
       terms: "服务条款",
     },
     header: {
-      home: "Multica 首页",
+      home: "研发云 Agent 工作台首页",
       navigation: "主导航",
       docs: "文档",
       menu: "菜单",
       githubStars: "GitHub，{count} 颗星",
       logIn: "登录",
-      getStarted: "开始使用",
+      getStarted: "进入工作台",
       dashboard: "进入工作台",
     },
     footer: {
-      tagline: "研发团队的 Agent 工作台。",
+      tagline: "自托管部署 · 数据留在内网。",
       navigation: "页脚导航",
       language: "语言",
-      copyright: "© {year} Multica. 保留所有权利。",
+      copyright: "© {year} 研发云 Agent 工作台",
       starTurns: "大家已经把这颗星吹转了 {count} 圈",
     },
     localeSuggestion: {
-      message: "Multica 提供中文版。",
+      message: "本工作台提供中文版。",
       action: "切换到中文",
       dismiss: "关闭",
     },

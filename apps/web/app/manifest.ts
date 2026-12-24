@@ -15,10 +15,10 @@ export const PWA_START_URL = "/inbox";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: "/",
-    name: "Multica",
-    short_name: "Multica",
+    name: "研发云 Agent 工作台",
+    short_name: "Agent 工作台",
     description:
-      "The team workspace for coding agents — assign tasks, run recurring checks, and review every result together.",
+      "自托管的研发团队 Agent 工作台 — 部署在自有基础设施，接入团队现有编码工具。",
     start_url: PWA_START_URL,
     scope: "/",
     display: "standalone",

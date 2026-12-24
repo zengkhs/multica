@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import Script from "next/script";
 import { Inter, Geist_Mono, JetBrains_Mono, Source_Serif_4 } from "next/font/google";
 import { ThemeProvider } from "@/components/theme-provider";
@@ -87,53 +88,42 @@ export const viewport: Viewport = {
   ],
 };
 
-export const metadata: Metadata = {
-  metadataBase: new URL("https://www.multica.ai"),
-  title: {
-    default: SITE_TITLE,
-    template: TITLE_TEMPLATE,
-  },
-  description:
-    "The team workspace for coding agents. Connect Antigravity, Claude Code, Codex, and more to one shared board — run recurring engineering work and review every result.",
-  icons: {
-    icon: [{ url: "/favicon.svg", type: "image/svg+xml" }],
-    shortcut: ["/favicon.svg"],
-    // iOS never reads the manifest's icons for the home screen; it needs its
-    // own opaque, full-bleed square and rounds the corners itself.
-    apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180" }],
-  },
-  // Home-screen behaviour: launch without browser chrome, and label the icon
-  // "Multica" rather than the long SEO <title>. `capable` renders the
-  // standardised `mobile-web-app-capable` tag — Next 16 no longer emits the
-  // deprecated apple-prefixed spelling, so iOS standalone rides on the
-  // manifest's `display` instead (honoured since iOS 16.4).
-  appleWebApp: {
-    capable: true,
-    title: "Multica",
-    // `default` keeps the web view below the status bar, which iOS paints in
-    // the theme colour with legible text. `black-translucent` would put the
-    // page under it too, but always draws the status text white, unreadable
-    // on the light themes.
-    statusBarStyle: "default",
-  },
-  openGraph: {
-    type: "website",
-    siteName: "Multica",
-    locale: "en_US",
-  },
-  twitter: {
-    card: "summary_large_image",
-    site: "@MulticaAI",
-    creator: "@MulticaAI",
-  },
-  alternates: {
-    canonical: "/",
-  },
-  robots: {
-    index: true,
-    follow: true,
-  },
-};
+export async function generateMetadata(): Promise<Metadata> {
+  const h = await headers();
+  const host = h.get("x-forwarded-host") ?? h.get("host") ?? "localhost:3000";
+  const protocol = h.get("x-forwarded-proto") ?? "http";
+  return {
+    metadataBase: new URL(`${protocol}://${host}`),
+    title: {
+      default: SITE_TITLE,
+      template: TITLE_TEMPLATE,
+    },
+    description:
+      "Self-hosted team workspace for coding agents. Deploy on your own infrastructure and keep tasks, code, and logs in your network.",
+    icons: {
+      icon: [{ url: "/favicon.svg", type: "image/svg+xml" }],
+      shortcut: ["/favicon.svg"],
+      apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180" }],
+    },
+    appleWebApp: {
+      capable: true,
+      title: "Agent Workspace",
+      statusBarStyle: "default",
+    },
+    openGraph: {
+      type: "website",
+      siteName: "Agent Workspace",
+      locale: "en_US",
+    },
+    alternates: {
+      canonical: "/",
+    },
+    robots: {
+      index: true,
+      follow: true,
+    },
+  };
+}
 
 export default async function RootLayout({
   children,

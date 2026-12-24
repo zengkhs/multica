@@ -1,1 +1,1 @@
-Multica — The team workspace for your coding agents.
+研发云 Agent 工作台 — 自托管部署，把团队的 Coding Agent 放进同一张内网看板。

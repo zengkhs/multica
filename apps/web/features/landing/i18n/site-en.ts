@@ -5,11 +5,11 @@ export const enSiteCopy: Pick<LandingDict, "site" | "home" | "demo" | "meta"> = 
   demo: enDemoCopy,
   meta: {
     home: {
-      title: "Multica — The Team Workspace for Coding Agents",
+      title: "Agent Workspace — Self-Hosted",
       description:
-        "The team workspace for coding agents. Connect Antigravity, Claude Code, Codex, and more to one shared board — run recurring engineering work and review every result.",
-      ogTitle: "Multica — The Team Workspace for Coding Agents",
-      ogDescription: "One shared board for your team and the coding agents you already use. Self-hostable or cloud.",
+        "A self-hosted team workspace for coding agents. Deploy on your own infrastructure and connect the coding tools your team already uses.",
+      ogTitle: "Agent Workspace — Self-Hosted",
+      ogDescription: "One private board for your team and the coding agents you already use.",
     },
     about: {
       title: "About",
@@ -87,20 +87,20 @@ export const enSiteCopy: Pick<LandingDict, "site" | "home" | "demo" | "meta"> = 
       terms: "Terms",
     },
     header: {
-      home: "Multica home",
+      home: "Agent Workspace home",
       navigation: "Primary",
       docs: "Docs",
       menu: "Menu",
       githubStars: "GitHub, {count} stars",
       logIn: "Sign in",
-      getStarted: "Get started",
-      dashboard: "Dashboard",
+      getStarted: "Open workspace",
+      dashboard: "Open workspace",
     },
     footer: {
-      tagline: "The team workspace for coding agents.",
+      tagline: "Self-hosted · Your data stays in your network.",
       navigation: "Footer",
       language: "Language",
-      copyright: "© {year} Multica. All rights reserved.",
+      copyright: "© {year} Agent Workspace",
       starTurns: "Everyone has blown the star round {count} times",
     },
     localeSuggestion: {
