@@ -1,8 +1,10 @@
 import { LoginPage } from "@multica/views/auth";
+import { useT } from "@multica/views/i18n";
 import { DragStrip } from "@multica/views/platform";
 import { MulticaIcon } from "@multica/ui/components/common/multica-icon";
 
 export function DesktopLoginPage() {
+  const { t } = useT("auth");
   const handleGoogleLogin = () => {
     // Ask main to mint a one-time nonce and open the web login page in the
     // default browser. The deep-link callback is accepted only with that nonce.
@@ -19,6 +21,8 @@ export function DesktopLoginPage() {
           // Initial workspace navigation happens in routes.tsx via IndexRedirect.
         }}
         onGoogleLogin={handleGoogleLogin}
+        browserLoginLabel={t(($) => $.signin.browser)}
+        hideEmailLogin
       />
     </div>
   );

@@ -447,6 +447,27 @@ describe("LoginPage", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("hides the email form and description when hideEmailLogin is set", () => {
+    renderWithI18n(
+      <LoginPage
+        onSuccess={onSuccess}
+        onGoogleLogin={vi.fn()}
+        hideEmailLogin
+        browserLoginLabel="Sign in with browser"
+      />,
+    );
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/enter your email/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Sign in with browser" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /continue with google/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it("stores CSRF state and sensitive metadata in sessionStorage when starting Google OAuth", async () => {
     renderWithI18n(
       <LoginPage

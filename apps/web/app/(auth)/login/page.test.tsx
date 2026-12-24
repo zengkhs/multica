@@ -162,7 +162,9 @@ describe("LoginPage", () => {
     });
     render(<LoginPage />, { wrapper: createWrapper() });
     expect(screen.queryByText("CLI authorization incomplete")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Email")).toBeInTheDocument();
+    // Web sign-in hides the email code form; the sign-in card still renders.
+    expect(screen.getByText("Sign in to Multica")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
   });
 
   it("forwards desktop_nonce in the multica:// deep link when already signed in", async () => {
