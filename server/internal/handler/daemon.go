@@ -871,6 +871,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(context.Background())
 	qtx := h.Queries.WithTx(tx)
 	var afterCommit []func()
+	var registeredBuiltins []runtimeHostRegisteredBuiltin
 
 	if ownerID.Valid {
 		// Ownership pre-check: every row this daemon_id already holds in
@@ -1126,6 +1127,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		// Merges lock both runtime rows in their own transaction, so they
 		// must run after this registration commits the new row.
 		if !isCustom {
+			registeredBuiltins = append(registeredBuiltins, runtimeHostRegisteredBuiltin{runtime: registered, provider: provider})
 			registered, provider := registered, provider
 			afterCommit = append(afterCommit, func() {
 				h.mergeLegacyRuntimes(r, registered, provider, req.LegacyDaemonIDs, mergeOwnerID)
@@ -1236,6 +1238,10 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 	for _, fn := range afterCommit {
 		fn()
 	}
+	// Fold prior runtime-host daemon_ids (captured on the runtime_host row at
+	// adoption) into this host's pinned daemon so agents left on old runtime
+	// rows re-attach without manual rebinding.
+	h.mergeRuntimeHostLegacyRuntimes(r, wsUUID, req.DaemonID, mergeOwnerID, registeredBuiltins)
 
 	slog.Info("daemon registered", "workspace_id", req.WorkspaceID, "daemon_id", req.DaemonID, "runtimes_count", len(resp))
 

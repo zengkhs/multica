@@ -19,10 +19,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -980,14 +982,17 @@ type runtimeHostRow struct {
 	NextAttemptAt      pgtype.Timestamptz
 	PatID              pgtype.UUID
 	Driver             pgtype.Text
+	DaemonID           string
+	LegacyDaemonIDs    []string
 }
 
 func (p *RuntimeHostProvisioner) readHostRow(ctx context.Context, userID, workspaceID pgtype.UUID) (*runtimeHostRow, error) {
 	var row runtimeHostRow
 	err := p.DB.QueryRow(ctx, `
-		SELECT id, host_ref, status, bootstrap_expires_at, next_attempt_at, pat_id, driver
+		SELECT id, host_ref, status, bootstrap_expires_at, next_attempt_at, pat_id, driver,
+			COALESCE(daemon_id, ''), legacy_daemon_ids
 		FROM runtime_host WHERE user_id = $1 AND workspace_id = $2`,
-		userID, workspaceID).Scan(&row.ID, &row.HostRef, &row.Status, &row.BootstrapExpiresAt, &row.NextAttemptAt, &row.PatID, &row.Driver)
+		userID, workspaceID).Scan(&row.ID, &row.HostRef, &row.Status, &row.BootstrapExpiresAt, &row.NextAttemptAt, &row.PatID, &row.Driver, &row.DaemonID, &row.LegacyDaemonIDs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -1056,14 +1061,27 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 	}
 	name := runtimeHostName(userID, workspaceID)
 
+	// Pin the daemon_id across recreations so UpsertAgentRuntime reuses the
+	// existing agent_runtime rows (and agent.runtime_id) instead of creating
+	// fresh rows on every container/Pod rebuild. Legacy per-rebuild daemon_ids
+	// are recorded once so RegisterDaemon can fold them back automatically.
+	daemonID, legacyDaemonIDs, err := p.resolveRuntimeHostDaemonIdentity(ctx, row, userID, workspaceID)
+	if err != nil {
+		return fmt.Errorf("resolve runtime host daemon id: %w", err)
+	}
+	// A nil Go slice encodes as SQL NULL in text[], violating the NOT NULL column.
+	if legacyDaemonIDs == nil {
+		legacyDaemonIDs = []string{}
+	}
+
 	// CAS upsert: win the provisioning race or skip. A concurrent provisioner
 	// that already opened a fresh exchange window keeps ownership; a host
 	// activated in the last 30s is left alone UNLESS this pass inspected it
 	// and confirmed it dead. force (user-initiated rebuild) overrides all.
 	var hostID pgtype.UUID
 	err = p.DB.QueryRow(ctx, `
-		INSERT INTO runtime_host (user_id, workspace_id, driver, host_ref, status, bootstrap_secret_hash, bootstrap_expires_at)
-		VALUES ($1, $2, $3, $4, 'provisioning', $5, now() + ($6::int * interval '1 second'))
+		INSERT INTO runtime_host (user_id, workspace_id, driver, host_ref, status, bootstrap_secret_hash, bootstrap_expires_at, daemon_id, legacy_daemon_ids)
+		VALUES ($1, $2, $3, $4, 'provisioning', $5, now() + ($6::int * interval '1 second'), $9, $10::text[])
 		ON CONFLICT (user_id, workspace_id) DO UPDATE SET
 			driver = EXCLUDED.driver,
 			host_ref = EXCLUDED.host_ref,
@@ -1072,6 +1090,12 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 			bootstrap_expires_at = EXCLUDED.bootstrap_expires_at,
 			pat_id = NULL,
 			next_attempt_at = NULL,
+			daemon_id = CASE
+				WHEN COALESCE(runtime_host.daemon_id, '') <> '' THEN runtime_host.daemon_id
+				ELSE EXCLUDED.daemon_id END,
+			legacy_daemon_ids = CASE
+				WHEN COALESCE(runtime_host.daemon_id, '') <> '' THEN runtime_host.legacy_daemon_ids
+				ELSE EXCLUDED.legacy_daemon_ids END,
 			updated_at = now()
 		WHERE $7::boolean
 		   OR $8::boolean
@@ -1081,7 +1105,7 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 		       AND (runtime_host.bootstrap_expires_at IS NULL OR runtime_host.bootstrap_expires_at <= now()))
 		RETURNING id`,
 		userID, workspaceID, driverName, name, hashRuntimeHostSecret(secret),
-		int(runtimeHostBootstrapTTL/time.Second), force, confirmedDead).Scan(&hostID)
+		int(runtimeHostBootstrapTTL/time.Second), force, confirmedDead, daemonID, legacyDaemonIDs).Scan(&hostID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // another provisioner owns this host right now
 	}
@@ -1116,6 +1140,8 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 			"MULTICA_BOOTSTRAP_SECRET=" + secret,
 			"MULTICA_SERVER_URL=" + p.ServerURL,
 			"MULTICA_WORKSPACE_ID=" + uuidToString(workspaceID),
+			"MULTICA_DAEMON_ID=" + daemonID,
+			"MULTICA_DAEMON_DEVICE_NAME=" + name,
 			"MULTICA_DAEMON_AUTO_UPDATE=false",
 			"MULTICA_DAEMON_AUTO_RELOAD=false",
 		},
@@ -1131,7 +1157,8 @@ func (p *RuntimeHostProvisioner) ensureHost(ctx context.Context, userID, workspa
 		return fmt.Errorf("ensure host container: %w", err)
 	}
 	slog.Info("runtime host container started",
-		"user_id", uuidToString(userID), "workspace_id", uuidToString(workspaceID), "host", name)
+		"user_id", uuidToString(userID), "workspace_id", uuidToString(workspaceID), "host", name,
+		"daemon_id", daemonID, "legacy_daemon_ids", len(legacyDaemonIDs))
 	return nil
 }
 
@@ -1575,6 +1602,158 @@ func runtimeHostName(userID, workspaceID pgtype.UUID) string {
 	u := uuidToString(userID)
 	w := uuidToString(workspaceID)
 	return "multica-host-" + u[:8] + "-" + w[:8]
+}
+
+// deterministicRuntimeHostDaemonID mints the fallback UUID for a runtime-host
+// when no previous host runtime row exists to adopt. NewSHA1 (UUIDv5-style) is
+// stable for a given (user, workspace) pair.
+func deterministicRuntimeHostDaemonID(userID, workspaceID pgtype.UUID) string {
+	seed := "multica-runtime-host:" + uuidToString(userID) + ":" + uuidToString(workspaceID)
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(seed)).String()
+}
+
+type runtimeHostDaemonCandidate struct {
+	DaemonID   string
+	LastSeenAt time.Time
+}
+
+// selectRuntimeHostDaemonCandidate chooses the pinned daemon_id to adopt from
+// the historical daemon_ids of one runtime-host and returns the remaining
+// daemon_ids (sorted) to merge into it. The most recently seen daemon wins so
+// the current online runtime rows are updated in place rather than replaced.
+func selectRuntimeHostDaemonCandidate(candidates []runtimeHostDaemonCandidate) (chosen string, legacy []string) {
+	latestByID := make(map[string]time.Time, len(candidates))
+	for _, c := range candidates {
+		id := strings.TrimSpace(c.DaemonID)
+		if id == "" {
+			continue
+		}
+		if prev, ok := latestByID[id]; !ok || c.LastSeenAt.After(prev) {
+			latestByID[id] = c.LastSeenAt
+		}
+	}
+	if len(latestByID) == 0 {
+		return "", nil
+	}
+	ids := make([]string, 0, len(latestByID))
+	for id := range latestByID {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		ti, tj := latestByID[ids[i]], latestByID[ids[j]]
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return ids[i] < ids[j]
+	})
+	chosen = ids[0]
+	return chosen, ids[1:]
+}
+
+// resolveRuntimeHostDaemonIdentity returns the pinned daemon_id (and any
+// legacy daemon_ids to merge) for a provisioning attempt.
+//
+// Already-pinned rows reuse runtime_host.daemon_id verbatim. On first upgrade
+// (daemon_id still empty), we adopt from agent_runtime rows whose device_info
+// matches THIS runtime-host's device name (os.Hostname inside a K8s pod is the
+// pod name multica-host-<u8>-<w8>), strictly scoped to (workspace_id, owner_id)
+// so the user's laptop/desktop daemon rows are never adopted or merged.
+func (p *RuntimeHostProvisioner) resolveRuntimeHostDaemonIdentity(ctx context.Context, row *runtimeHostRow, userID, workspaceID pgtype.UUID) (string, []string, error) {
+	if row != nil && strings.TrimSpace(row.DaemonID) != "" {
+		return strings.TrimSpace(row.DaemonID), row.LegacyDaemonIDs, nil
+	}
+
+	hostName := runtimeHostName(userID, workspaceID)
+	rows, err := p.DB.Query(ctx, `
+		SELECT daemon_id, max(last_seen_at) AS last_seen_at
+		FROM agent_runtime
+		WHERE workspace_id = $1 AND owner_id = $2 AND daemon_id IS NOT NULL
+		  AND (device_info = $3 OR device_info LIKE $4)
+		GROUP BY daemon_id`,
+		workspaceID, userID, hostName, hostName+" · %")
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+
+	var candidates []runtimeHostDaemonCandidate
+	for rows.Next() {
+		var c runtimeHostDaemonCandidate
+		if err := rows.Scan(&c.DaemonID, &c.LastSeenAt); err != nil {
+			return "", nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return "", nil, err
+	}
+
+	chosen, legacy := selectRuntimeHostDaemonCandidate(candidates)
+	if chosen == "" {
+		return deterministicRuntimeHostDaemonID(userID, workspaceID), nil, nil
+	}
+	return chosen, legacy, nil
+}
+
+// runtimeHostRegisteredBuiltin is one built-in runtime row just upserted by a
+// daemon registration, used to fold prior runtime-host identities into it.
+type runtimeHostRegisteredBuiltin struct {
+	runtime  db.AgentRuntime
+	provider string
+}
+
+// mergeRuntimeHostLegacyRuntimes folds the historical daemon_ids recorded on a
+// runtime_host row into the newly upserted rows of that host's pinned daemon.
+// It runs ONLY when:
+//   - registration used a user credential (mergeOwnerID.Valid — PAT on hosts),
+//     matching mergeLegacyRuntimes's MUL-8154 fence (daemon tokens never merge);
+//   - runtime_host.daemon_id == req.DaemonID, i.e. this daemon IS the host's
+//     pinned identity (never another machine that happens to share workspace);
+//   - mergeLegacyRuntime itself re-verifies both rows are owned by mergeOwnerID
+//     under FOR UPDATE row locks inside its transaction.
+//
+// Best-effort per merge (logged inside mergeLegacyRuntimes): a failed merge
+// leaves the old row intact for the next registration to retry.
+func (h *Handler) mergeRuntimeHostLegacyRuntimes(r *http.Request, _ pgtype.UUID, daemonID string, mergeOwnerID pgtype.UUID, builtins []runtimeHostRegisteredBuiltin) {
+	if !mergeOwnerID.Valid || len(builtins) == 0 || h.DB == nil || h.Queries == nil || h.TxStarter == nil {
+		return
+	}
+	ctx := r.Context()
+	// Match on (user_id, daemon_id) rather than the host's provisioning workspace
+	// alone: the same host daemon also registers into any secondary workspace the
+	// user runs agents in, and those workspaces hold their own legacy runtime rows.
+	// mergeLegacyRuntimes still scopes candidates to b.runtime.WorkspaceID and
+	// mergeLegacyRuntime enforces workspace + owner equality under FOR UPDATE.
+	rows, err := h.DB.Query(ctx, `
+		SELECT legacy_daemon_ids
+		FROM runtime_host
+		WHERE user_id = $1 AND daemon_id = $2`,
+		mergeOwnerID, daemonID)
+	if err != nil {
+		slog.Warn("runtime host legacy merge lookup failed", "daemon_id", daemonID, "error", err)
+		return
+	}
+	defer rows.Close()
+
+	var legacyIDs []string
+	for rows.Next() {
+		var ids []string
+		if err := rows.Scan(&ids); err != nil {
+			rows.Close()
+			slog.Warn("runtime host legacy ids scan failed", "daemon_id", daemonID, "error", err)
+			return
+		}
+		legacyIDs = append(legacyIDs, ids...)
+	}
+	// Close before merging so mergeLegacyRuntime can immediately acquire a
+	// pool connection for its own transaction even when pool max is 1.
+	rows.Close()
+	if len(legacyIDs) == 0 {
+		return
+	}
+	for _, b := range builtins {
+		h.mergeLegacyRuntimes(r, b.runtime, b.provider, legacyIDs, mergeOwnerID)
+	}
 }
 
 func generateRuntimeHostSecret() (string, error) {
