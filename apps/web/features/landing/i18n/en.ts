@@ -4911,7 +4911,7 @@ export function createEnDict(): LandingDict {
       },
       released: "Released {date}",
       whatsNew: "What’s new",
-      versionUnavailable: "Version unavailable. See all releases on GitHub.",
+      versionUnavailable: "Version unavailable. Please try again later.",
     },
     allPlatforms: {
       title: "All downloads",

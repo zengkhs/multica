@@ -4421,7 +4421,7 @@ export function createKoDict(): LandingDict {
         },
         released: "{date} 출시",
         whatsNew: "새로운 내용",
-        versionUnavailable: "버전을 확인할 수 없습니다. GitHub에서 모든 릴리스를 확인하세요.",
+        versionUnavailable: "버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.",
       },
       allPlatforms: {
         title: "모든 다운로드",

@@ -4399,7 +4399,7 @@ export function createJaDict(): LandingDict {
         },
         released: "{date} リリース",
         whatsNew: "新着情報",
-        versionUnavailable: "バージョンを確認できません。GitHub ですべてのリリースをご確認ください。",
+        versionUnavailable: "バージョンを確認できません。しばらくしてからもう一度お試しください。",
       },
       allPlatforms: {
         title: "すべてのダウンロード",

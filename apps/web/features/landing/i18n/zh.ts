@@ -4891,7 +4891,7 @@ export function createZhDict(): LandingDict {
       },
       released: "{date} 发布",
       whatsNew: "更新内容",
-      versionUnavailable: "暂时获取不到版本信息，请到 GitHub 查看所有版本。",
+      versionUnavailable: "暂时获取不到版本信息，请稍后重试。",
     },
     allPlatforms: {
       title: "全部下载",

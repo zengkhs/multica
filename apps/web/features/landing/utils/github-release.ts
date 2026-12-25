@@ -6,6 +6,7 @@ import {
   type DownloadSizes,
   type GitHubAsset,
 } from "./parse-release-assets";
+import { getDownloadManifestUrl, parseSelfHostedRelease } from "./download-source";
 
 /**
  * Server-side fetcher for the latest downloadable Multica release,
@@ -60,6 +61,44 @@ interface GitHubReleasePayload {
 }
 
 export async function fetchLatestRelease(): Promise<LatestRelease> {
+  // Self-hosted deployments publish their own artifacts + manifest.json
+  // (desktop installers, CLI, mobile APK). Prefer that feed; GitHub is only
+  // a fallback for environments that still run the upstream landing page.
+  const selfHosted = await fetchSelfHostedRelease();
+  if (selfHosted) return selfHosted;
+  return fetchGitHubLatestRelease();
+}
+
+async function fetchSelfHostedRelease(): Promise<LatestRelease | null> {
+  const manifestUrl = getDownloadManifestUrl();
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Download manifest timed out after ${RELEASE_TIMEOUT_MS}ms`)),
+    RELEASE_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(manifestUrl, {
+      next: { revalidate: REVALIDATE_SECONDS },
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Download manifest responded ${res.status}`);
+    }
+    const parsed = parseSelfHostedRelease(await res.json(), manifestUrl);
+    if (!parsed) {
+      throw new Error("Download manifest has no desktop release");
+    }
+    return parsed;
+  } catch (err) {
+    console.warn("[download] self-hosted manifest unavailable, falling back to GitHub:", err);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchGitHubLatestRelease(): Promise<LatestRelease> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",

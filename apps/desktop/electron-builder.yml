@@ -134,13 +134,17 @@ win:
     - nsis
   artifactName: multica-desktop-${version}-windows-${arch}.${ext}
 publish:
-  provider: github
-  owner: multica-ai
-  repo: multica
-  # Align with our CLI release flow which pre-creates a *published* GitHub
-  # Release via `gh release create`. The electron-builder default of
-  # `releaseType: draft` conflicts with `existingType=release` and causes
-  # uploads of the DMG/ZIP/blockmaps/latest-mac.yml to be silently skipped,
-  # which breaks electron-updater auto-update on installed clients.
-  releaseType: release
+  # 自托管内网更新源（研发云定制版）：electron-updater 打包时把此配置写入
+  # app-update.yml，运行时按 channel 向 ${url}/ 拉取更新元数据：
+  #   win x64    -> latest.yml
+  #   win arm64  -> latest-arm64.yml  (package.mjs 设 channel=latest-arm64)
+  #   mac arm64  -> latest-mac.yml
+  #   mac x64    -> latest-x64-mac.yml (package.mjs 设 channel=latest-x64)
+  # 安装包与 latest*.yml / *.blockmap 由发布流程上传到 28.177 的
+  # /root/multica-downloads/desktop/，经 nginx 容器 multica-downloads 提供。
+  # 与 CLI 一致：不要指向公网 GitHub，否则定制版会被上游覆盖。
+  # 若需发上游 GitHub Release，改回 provider: github / owner: multica-ai /
+  # repo: multica / releaseType: release 即可。
+  provider: generic
+  url: http://192.168.28.177:30890/downloads/desktop
 npmRebuild: false

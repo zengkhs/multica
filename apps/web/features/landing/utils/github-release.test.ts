@@ -45,12 +45,18 @@ function releasePayload(overrides: {
 }
 
 function mockFetchWithReleases(releases: unknown[]) {
-  const fetchMock = vi.fn().mockResolvedValue(
-    new Response(JSON.stringify(releases), {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    // These cases exercise the GitHub fallback; the self-hosted manifest is
+    // absent in this environment so the fetcher falls through to GitHub.
+    if (url.includes("manifest.json")) {
+      return new Response("not found", { status: 404 });
+    }
+    return new Response(JSON.stringify(releases), {
       status: 200,
       headers: { "Content-Type": "application/json" },
-    }),
-  );
+    });
+  });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
@@ -178,7 +184,8 @@ describe("fetchLatestRelease", () => {
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
       const pending = fetchLatestRelease();
-      await vi.advanceTimersByTimeAsync(RELEASE_TIMEOUT_MS);
+      // Self-hosted manifest times out first, then the GitHub fallback.
+      await vi.advanceTimersByTimeAsync(RELEASE_TIMEOUT_MS * 2);
 
       await expect(pending).resolves.toMatchObject({ version: null, assets: {} });
       expect(warnSpy).toHaveBeenCalled();
@@ -202,7 +209,8 @@ describe("fetchLatestRelease", () => {
       vi.spyOn(console, "warn").mockImplementation(() => {});
 
       const pending = fetchLatestRelease();
-      await vi.advanceTimersByTimeAsync(RELEASE_TIMEOUT_MS);
+      // Self-hosted manifest times out first, then the GitHub fallback.
+      await vi.advanceTimersByTimeAsync(RELEASE_TIMEOUT_MS * 2);
 
       await expect(pending).resolves.toMatchObject({ version: null, assets: {} });
     } finally {
