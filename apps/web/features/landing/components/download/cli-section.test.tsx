@@ -23,8 +23,7 @@ vi.mock("../../i18n", () => ({
   }),
 }));
 
-const WINDOWS_CMD =
-  "irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex";
+const WINDOWS_CMD = "irm http://192.168.28.177:30890/downloads/install.ps1 | iex";
 
 describe("CliSection", () => {
   // The switch itself is covered in @multica/views; this checks the landing

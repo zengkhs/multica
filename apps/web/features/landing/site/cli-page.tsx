@@ -58,11 +58,10 @@ function Hero() {
 const INSTALL: { title: string; body: string; code: CodeVariant[] }[] = [
   {
     title: "Install it",
-    body: "One line in a terminal on macOS and Linux, or in PowerShell on Windows. Homebrew works too.",
+    body: "One line in a terminal on macOS and Linux, or in PowerShell on Windows.",
     code: [
-      { label: "macOS / Linux", code: "curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash" },
-      { label: "Windows", code: "irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex" },
-      { label: "Homebrew", code: "brew install multica-ai/tap/multica" },
+      { label: "macOS / Linux", code: "curl -fsSL http://192.168.28.177:30890/downloads/install.sh | bash" },
+      { label: "Windows", code: "irm http://192.168.28.177:30890/downloads/install.ps1 | iex" },
     ],
   },
   {
