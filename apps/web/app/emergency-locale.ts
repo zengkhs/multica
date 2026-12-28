@@ -1,24 +1,16 @@
-import { matchLocale, type SupportedLocale } from "@multica/core/i18n";
+import type { SupportedLocale } from "@multica/core/i18n";
 import { createBrowserCookieLocaleAdapter } from "@multica/core/i18n/browser";
+import {
+  DEFAULT_WEB_LOCALE,
+  resolveLocaleFromSignals,
+} from "@/lib/locale-routing";
 
 export function resolveEmergencyLocale(): SupportedLocale {
   const adapter = createBrowserCookieLocaleAdapter();
-  let cookieLocale: string | null = null;
-  let browserLocales: readonly string[] = [];
-
   try {
-    cookieLocale = adapter.getUserChoice();
+    return resolveLocaleFromSignals({ cookieLocale: adapter.getUserChoice() });
   } catch {
     // A blocked cookie should not be able to break the last-resort UI.
+    return DEFAULT_WEB_LOCALE;
   }
-
-  try {
-    browserLocales = adapter.getSystemPreferences();
-  } catch {
-    // Browser language detection is best-effort in the emergency boundary.
-  }
-
-  return matchLocale(
-    [cookieLocale ?? "", ...browserLocales].filter(Boolean),
-  );
 }

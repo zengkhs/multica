@@ -121,9 +121,11 @@ describe("proxy legacy workspace route redirects", () => {
   });
 
   it.each(["multica.ai", "www.multica.ai"])(
-    "does not redirect public marketing root on %s",
+    "sends first-time public marketing root on %s to the Chinese site",
     (host) => {
-      expect(redirectLocation("/", sessionCookies, host)).toBeNull();
+      expect(redirectLocation("/", sessionCookies, host)).toBe(
+        `https://${host}/zh`,
+      );
     },
   );
 
@@ -147,7 +149,7 @@ describe("proxy runtime upstream rewrites", () => {
       expect(res.headers.get("x-middleware-rewrite")).toBeNull();
       expect(
         res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
-      ).toBe("en");
+      ).toBe("zh-Hans");
     });
   });
 
@@ -168,7 +170,7 @@ describe("proxy runtime upstream rewrites", () => {
       expect(res.headers.get("x-middleware-rewrite")).toBeNull();
       expect(
         res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
-      ).toBe("en");
+      ).toBe("zh-Hans");
     });
   });
 
@@ -307,6 +309,18 @@ describe("proxy root and locale handling", () => {
       res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
     ).toBe("zh-Hans");
   });
+
+  it("defaults to Simplified Chinese on first visits without a locale cookie", () => {
+    const root = proxy(makeRequest("/"));
+    expect(root.status).toBe(307);
+    expect(root.headers.get("location")).toBe("https://app.multica.test/zh");
+
+    const login = proxy(makeRequest("/login"));
+    expect(login.headers.get("location")).toBeNull();
+    expect(
+      login.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
+    ).toBe("zh-Hans");
+  });
 });
 
 describe("proxy marketing-site language URLs", () => {
@@ -327,8 +341,15 @@ describe("proxy marketing-site language URLs", () => {
     expect(localeOf(res)).toBe(locale);
   });
 
-  it("keeps English URLs English for visitors who have not picked a language", () => {
-    const res = proxy(withAcceptLanguage("/download", "zh-CN,zh;q=0.9"));
+  it("sends first-time visitors (no language cookie) to the Chinese site", () => {
+    const res = proxy(withAcceptLanguage("/download", "en-US,en;q=0.9"));
+
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toBe("https://www.multica.ai/zh/download");
+  });
+
+  it("keeps English URLs English when the visitor explicitly picked English", () => {
+    const res = proxy(makeRequest("/download", { "multica-locale": "en" }));
 
     expect(res.headers.get("location")).toBeNull();
     expect(res.headers.get("x-middleware-rewrite")).toBeNull();
@@ -403,7 +424,7 @@ describe("proxy AI visit log", () => {
     visit("/llms.txt", { "user-agent": "curl/8.7.1" });
 
     expect(loggedLines(info)).toEqual([
-      expect.objectContaining({ app: "web", path: "/download", agent: "ClaudeBot", format: "html", status: null }),
+      expect.objectContaining({ app: "web", path: "/download", agent: "ClaudeBot", format: "html", status: 307 }),
       expect.objectContaining({ path: "/zh/about", agent: "ChatGPT-User" }),
       expect.objectContaining({ path: "/llms.txt", signal: "markdown-request", format: "markdown" }),
     ]);

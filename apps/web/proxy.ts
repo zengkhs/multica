@@ -2,6 +2,7 @@ import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server
 import { buildAiVisitRecord, reportAiVisit, type AiVisitFormat } from "@multica/core/ai-traffic";
 import { LOCALE_COOKIE, type SupportedLocale } from "@multica/core/i18n";
 import {
+  DEFAULT_WEB_LOCALE,
   isSupportedLocale,
   MULTICA_LOCALE_HEADER,
   resolveLocaleFromSignals,
@@ -73,11 +74,13 @@ function routeLandingLocale(
   }
   if (!isLandingPath(pathname)) return null;
 
-  // A remembered language choice goes to that language's URL. Without one the
-  // root URL stays English — the same page crawlers index — and the page
-  // offers the browser's language rather than switching to it.
+  // A remembered language choice goes to that language's URL. On a self-hosted
+  // deployment, first-time visitors without a language cookie default to
+  // Simplified Chinese instead of the upstream English root.
   const cookie = req.cookies.get(LOCALE_COOKIE)?.value ?? null;
-  const chosen = isSupportedLocale(cookie) ? landingPathLocale(cookie) : "en";
+  const chosen = landingPathLocale(
+    isSupportedLocale(cookie) ? cookie : DEFAULT_WEB_LOCALE,
+  );
   if (chosen !== "en") {
     const url = req.nextUrl.clone();
     url.pathname = localizeHref(chosen, pathname);

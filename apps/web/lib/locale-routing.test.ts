@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_WEB_LOCALE,
   isSupportedLocale,
   resolveLocaleFromSignals,
 } from "./locale-routing";
@@ -14,6 +15,17 @@ describe("locale routing", () => {
     expect(isSupportedLocale(null)).toBe(false);
   });
 
+  it("defaults to Simplified Chinese when no language cookie is set", () => {
+    expect(DEFAULT_WEB_LOCALE).toBe("zh-Hans");
+    expect(resolveLocaleFromSignals({})).toBe("zh-Hans");
+    expect(
+      resolveLocaleFromSignals({ acceptLanguage: "en-US,en;q=0.9" }),
+    ).toBe("zh-Hans");
+    expect(
+      resolveLocaleFromSignals({ acceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8" }),
+    ).toBe("zh-Hans");
+  });
+
   it("normalizes legacy landing zh cookies to the app locale", () => {
     expect(
       resolveLocaleFromSignals({
@@ -23,7 +35,7 @@ describe("locale routing", () => {
     ).toBe("zh-Hans");
   });
 
-  it("prefers cookie locale over Accept-Language", () => {
+  it("prefers cookie locale over browser language", () => {
     expect(
       resolveLocaleFromSignals({
         cookieLocale: "en",
@@ -32,27 +44,14 @@ describe("locale routing", () => {
     ).toBe("en");
   });
 
-  it("falls back to Accept-Language when no cookie is set", () => {
-    expect(
-      resolveLocaleFromSignals({
-        acceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8",
-      }),
-    ).toBe("zh-Hans");
+  it("matches regional cookie locales", () => {
+    expect(resolveLocaleFromSignals({ cookieLocale: "ko-KR" })).toBe("ko");
+    expect(resolveLocaleFromSignals({ cookieLocale: "ja-JP" })).toBe("ja");
   });
 
-  it("matches Korean browser language signals", () => {
-    expect(
-      resolveLocaleFromSignals({
-        acceptLanguage: "ko-KR,ko;q=0.9,en;q=0.8",
-      }),
-    ).toBe("ko");
-  });
-
-  it("matches Japanese browser language signals", () => {
-    expect(
-      resolveLocaleFromSignals({
-        acceptLanguage: "ja-JP,ja;q=0.9,en;q=0.8",
-      }),
-    ).toBe("ja");
+  it("falls back to the default for unrecognized cookies", () => {
+    expect(resolveLocaleFromSignals({ cookieLocale: "x-private-only" })).toBe(
+      "zh-Hans",
+    );
   });
 });
