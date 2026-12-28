@@ -6,7 +6,7 @@ import {
   type DownloadSizes,
   type GitHubAsset,
 } from "./parse-release-assets";
-import { getDownloadManifestUrl, parseSelfHostedRelease } from "./download-source";
+import { getDownloadManifestUrl, parseSelfHostedRelease, type MobileRelease } from "./download-source";
 
 /**
  * Server-side fetcher for the latest downloadable Multica release,
@@ -35,6 +35,8 @@ export interface LatestRelease {
   htmlUrl: string | null;
   assets: DownloadAssets;
   sizes: DownloadSizes;
+  /** Android builds from the self-hosted manifest; absent for GitHub releases. */
+  mobile?: MobileRelease;
 }
 
 // Five candidates tolerates four consecutive incomplete releases before

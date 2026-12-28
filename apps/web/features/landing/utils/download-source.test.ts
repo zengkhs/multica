@@ -96,6 +96,44 @@ describe("parseSelfHostedRelease", () => {
     expect(release?.assets).toEqual({});
   });
 
+  it("maps the mobile section into Android artifacts", () => {
+    const release = parseSelfHostedRelease(
+      {
+        desktop: {
+          latest: "1.0.0",
+          artifacts: [{ os: "windows", arch: "x64", file: "desktop/win.exe" }],
+        },
+        mobile: {
+          latest: "0.6.161",
+          artifacts: [
+            {
+              version: "0.6.161",
+              os: "android",
+              arch: "arm64-v8a",
+              file: "mobile/0.6.161/app-arm64.apk",
+              sha256: "abc",
+              size: 123,
+            },
+            { os: "ios", arch: "arm64", file: "mobile/app.ipa" },
+          ],
+        },
+      },
+      MANIFEST_URL,
+    );
+
+    expect(release?.mobile).toEqual({
+      version: "0.6.161",
+      artifacts: [
+        {
+          arch: "arm64-v8a",
+          url: "http://192.168.28.177:30890/downloads/mobile/0.6.161/app-arm64.apk",
+          size: 123,
+          sha256: "abc",
+        },
+      ],
+    });
+  });
+
   it("returns null when there is no desktop section or release data", () => {
     expect(parseSelfHostedRelease(null, MANIFEST_URL)).toBeNull();
     expect(parseSelfHostedRelease({ mobile: {} }, MANIFEST_URL)).toBeNull();

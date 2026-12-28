@@ -4925,6 +4925,14 @@ export function createEnDict(): LandingDict {
       unavailable: "Not available",
       allReleases: "All releases",
     },
+    android: {
+      title: "Android app",
+      sub: "Download the APK for your Android phone, sign in to the same self-hosted server, and check for updates in the app.",
+      version: "Version {version}",
+      download: "Download APK",
+      recommended: "Recommended",
+      allReleases: "All releases",
+    },
     cli: {
       title: "On a server or a remote dev box?",
       sub: "Install the CLI and run the same daemon there. The commands work over SSH too.",

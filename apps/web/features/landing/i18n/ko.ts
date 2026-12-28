@@ -4435,6 +4435,14 @@ export function createKoDict(): LandingDict {
         unavailable: "사용할 수 없음",
         allReleases: "모든 릴리스",
       },
+      android: {
+        title: "Android 앱",
+        sub: "APK를 Android 휴대폰에 설치하고 같은 셀프 호스팅 서버에 로그인하세요. 앱 안에서 업데이트를 확인할 수 있습니다.",
+        version: "버전 {version}",
+        download: "APK 다운로드",
+        recommended: "추천",
+        allReleases: "모든 릴리스",
+      },
       cli: {
         title: "서버나 원격 개발 환경에서 사용하시나요?",
         sub: "CLI를 설치해 그곳에서 같은 데몬을 실행하세요. SSH에서도 같은 명령을 그대로 사용할 수 있습니다.",

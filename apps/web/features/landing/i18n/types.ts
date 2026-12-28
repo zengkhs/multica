@@ -405,6 +405,15 @@ export type LandingDict = {
       unavailable: string;
       allReleases: string;
     };
+    android: {
+      title: string;
+      sub: string;
+      /** `{version}` is the mobile release version. */
+      version: string;
+      download: string;
+      recommended: string;
+      allReleases: string;
+    };
     cli: {
       title: string;
       sub: string;

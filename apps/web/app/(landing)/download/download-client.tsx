@@ -6,6 +6,7 @@ import { useLocale } from "@/features/landing/i18n";
 import { SitePage } from "@/features/landing/site/site-page";
 import { localizeHref } from "@/lib/landing-locale-path";
 import { DownloadHero } from "@/features/landing/components/download/hero";
+import { AndroidDownloads } from "@/features/landing/components/download/android-downloads";
 import { CliSection } from "@/features/landing/components/download/cli-section";
 import { DownloadStarted } from "@/features/landing/components/download/started";
 import { useDetectedPlatform } from "@/features/landing/components/download/use-detected-platform";
@@ -52,6 +53,7 @@ export function DownloadClient({
       ) : (
         <>
           <DownloadHero detected={detected} release={release} onStart={setStarted} />
+          <AndroidDownloads mobile={release.mobile} />
           <CliSection />
         </>
       )}

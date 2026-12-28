@@ -37,6 +37,15 @@ export interface SelfHostedDesktopArtifact {
   size?: number;
 }
 
+export interface SelfHostedMobileArtifact {
+  version?: string;
+  os?: string;
+  arch?: string;
+  file?: string;
+  sha256?: string;
+  size?: number;
+}
+
 export interface SelfHostedManifest {
   updated_at?: string;
   source?: { base_url?: string };
@@ -44,6 +53,23 @@ export interface SelfHostedManifest {
     latest?: string;
     artifacts?: SelfHostedDesktopArtifact[];
   };
+  mobile?: {
+    latest?: string | null;
+    artifacts?: SelfHostedMobileArtifact[];
+  };
+}
+
+/** One downloadable Android build (an APK for a single ABI). */
+export interface MobileDownloadArtifact {
+  arch: string;
+  url: string;
+  size?: number;
+  sha256?: string;
+}
+
+export interface MobileRelease {
+  version: string | null;
+  artifacts: MobileDownloadArtifact[];
 }
 
 export interface SelfHostedRelease {
@@ -52,6 +78,7 @@ export interface SelfHostedRelease {
   htmlUrl: string | null;
   assets: DownloadAssets;
   sizes: DownloadSizes;
+  mobile?: MobileRelease;
 }
 
 /** Resolve an artifact path (relative to the feed) to an absolute download URL. */
@@ -141,5 +168,29 @@ export function parseSelfHostedRelease(
     htmlUrl: `${baseUrl}/`,
     assets,
     sizes,
+    mobile: parseMobileRelease(m.mobile, baseUrl),
   };
+}
+
+function parseMobileRelease(
+  mobile: SelfHostedManifest["mobile"],
+  baseUrl: string,
+): MobileRelease | undefined {
+  if (!mobile || typeof mobile !== "object") return undefined;
+  const raw = Array.isArray(mobile.artifacts) ? mobile.artifacts : [];
+  const artifacts: MobileDownloadArtifact[] = [];
+  for (const artifact of raw) {
+    if (!artifact || typeof artifact.file !== "string" || !artifact.file) continue;
+    if (artifact.os && String(artifact.os).toLowerCase() !== "android") continue;
+    const arch = typeof artifact.arch === "string" && artifact.arch ? artifact.arch : "unknown";
+    artifacts.push({
+      arch,
+      url: resolveArtifactUrl(artifact.file, baseUrl),
+      ...(typeof artifact.size === "number" ? { size: artifact.size } : {}),
+      ...(typeof artifact.sha256 === "string" && artifact.sha256 ? { sha256: artifact.sha256 } : {}),
+    });
+  }
+  const version = typeof mobile.latest === "string" && mobile.latest ? mobile.latest : null;
+  if (!version && artifacts.length === 0) return undefined;
+  return { version, artifacts };
 }

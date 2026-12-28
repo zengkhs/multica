@@ -4413,6 +4413,14 @@ export function createJaDict(): LandingDict {
         unavailable: "利用できません",
         allReleases: "すべてのリリース",
       },
+      android: {
+        title: "Android アプリ",
+        sub: "APK を Android スマートフォンにインストールし、同じセルフホストサーバーにサインインします。アプリ内で更新を確認できます。",
+        version: "バージョン {version}",
+        download: "APK をダウンロード",
+        recommended: "おすすめ",
+        allReleases: "すべてのリリース",
+      },
       cli: {
         title: "サーバーやリモート開発環境で使いますか?",
         sub: "CLI をインストールして、そこで同じデーモンを動かせます。同じコマンドが SSH 上でもそのまま使えます。",

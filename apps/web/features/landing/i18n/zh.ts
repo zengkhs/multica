@@ -4905,6 +4905,14 @@ export function createZhDict(): LandingDict {
       unavailable: "暂不可用",
       allReleases: "所有版本",
     },
+    android: {
+      title: "Android 客户端",
+      sub: "下载 APK 安装到安卓手机，登录同一个自建服务器，支持应用内检查更新。",
+      version: "{version} 版",
+      download: "下载 APK",
+      recommended: "推荐",
+      allReleases: "所有版本",
+    },
     cli: {
       title: "在服务器或远程开发机上？",
       sub: "安装 CLI，在那里运行同一个守护进程。通过 SSH 执行同样的命令即可。",
