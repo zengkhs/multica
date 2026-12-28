@@ -1965,6 +1965,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Post("/runtimes/{runtimeId}/local-skills/import/{requestId}/result", h.ReportLocalSkillImportResult)
 		r.Post("/runtimes/{runtimeId}/environment-commands/claim", h.ClaimEnvironmentCommands)
 		r.Post("/runtimes/{runtimeId}/environment-commands/{commandId}/result", h.ReportEnvironmentCommandResult)
+		r.Post("/runtimes/{runtimeId}/cli-config/result", h.ReportOpencodeConfigResult)
+		r.Post("/runtimes/{runtimeId}/opencode-config/result", h.ReportOpencodeConfigResult)
 		r.Post("/runtimes/{runtimeId}/github-star/claim", h.ClaimDaemonGithubStarRequest)
 		r.Post("/runtimes/{runtimeId}/github-star/{requestId}/complete", h.CompleteDaemonGithubStarRequest)
 
@@ -2111,6 +2113,14 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		// Per-user runtime host state + forced rebuild (plan A).
 		r.Get("/api/rdcloud/runtime-host", h.GetMyRuntimeHost)
 		r.Post("/api/rdcloud/runtime-host/rebuild", h.RebuildMyRuntimeHost)
+		// One-click CLI config for the caller's runtime host (models + MCP),
+		// scoped by ?cli= / body.cli; /opencode-config is the legacy alias.
+		r.Get("/api/rdcloud/cli-config", h.GetMyOpencodeConfig)
+		r.Put("/api/rdcloud/cli-config", h.UpdateMyOpencodeConfig)
+		r.Delete("/api/rdcloud/cli-config", h.RevokeMyOpencodeConfig)
+		r.Get("/api/rdcloud/opencode-config", h.GetMyOpencodeConfig)
+		r.Put("/api/rdcloud/opencode-config", h.UpdateMyOpencodeConfig)
+		r.Delete("/api/rdcloud/opencode-config", h.RevokeMyOpencodeConfig)
 		// A task token authenticates as its runtime owner whoever triggered
 		// the run. The profile is who the person is, so changing it needs that
 		// owner behind the run (RequireSelf) or a human credential; the other

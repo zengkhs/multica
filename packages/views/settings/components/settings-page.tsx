@@ -17,6 +17,7 @@ import { AccountTab } from "./account-tab";
 import { PreferencesTab } from "./preferences-tab";
 import { AppearanceTab } from "./appearance-tab";
 import { TokensTab } from "./tokens-tab";
+import { TerminalCliTab } from "./terminal-cli-tab";
 import { WorkspaceTab } from "./workspace-tab";
 import { MembersTab } from "./members-tab";
 import { CodeTab } from "./code-tab";
@@ -106,6 +107,8 @@ function renderTabContent(
       return <VoiceInputTab />;
     case "tokens":
       return <TokensTab />;
+    case "terminal-cli":
+      return <TerminalCliTab />;
     case "workspace":
       return <WorkspaceTab />;
     case "members":

@@ -791,6 +791,61 @@ export interface RdcloudStatus {
   expires_at?: string;
 }
 
+/** A CLI available inside the user's runtime host.
+ *  `configurable` means the gateway can apply models/MCPs to it; `builtin`
+ *  means it already receives the gateway catalog natively. */
+export interface RuntimeCLIOption {
+  id: string;
+  configurable: boolean;
+  builtin: boolean;
+}
+
+/** One model exposed by a user-defined OpenAI-compatible provider. */
+export interface CliCustomProviderModel {
+  id: string;
+  name: string;
+}
+
+/** User-defined provider as returned by the API (api_key is masked). */
+export interface CliCustomProviderView {
+  name: string;
+  label: string;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_mask?: string;
+  models: CliCustomProviderModel[];
+}
+
+/** User-defined provider payload sent on save; empty api_key keeps the stored one. */
+export interface CliCustomProviderInput {
+  name: string;
+  label: string;
+  base_url: string;
+  api_key: string;
+  models: CliCustomProviderModel[];
+}
+
+/** One-click CLI configuration for the signed-in user's runtime host.
+ *  `selection` is what the user picked for `cli`; `version` /
+ *  `applied_version` track whether the host daemon has applied it. */
+export interface CliConfigResponse {
+  enabled: boolean;
+  cli: string;
+  available_clis: RuntimeCLIOption[];
+  available_models: string[];
+  available_mcps: { slug: string; name: string }[];
+  selection: { models: string[]; mcps: string[] };
+  custom_providers: CliCustomProviderView[];
+  version: number;
+  applied_version: number;
+  applied_at?: string;
+  last_error: string;
+  catalog_error?: string;
+  host_status?: string;
+}
+
+export type OpencodeConfigResponse = CliConfigResponse;
+
 /** Response header carrying the plan's enforced dashboard history limit. */
 export const DASHBOARD_HISTORY_LIMIT_HEADER = "X-Dashboard-History-Limit-Days";
 
@@ -1666,6 +1721,34 @@ export class ApiClient {
    *  state for the signed-in user. Never triggers a refresh itself. */
   async rdcloudStatus(): Promise<RdcloudStatus> {
     return this.fetch("/api/rdcloud/status", { method: "GET" });
+  }
+
+  /** Available CLIs, gateway models/MCP servers, and the saved selection for `cli`. */
+  async getCliConfig(cli?: string): Promise<CliConfigResponse> {
+    const query = cli ? `?cli=${encodeURIComponent(cli)}` : "";
+    return this.fetch(`/api/rdcloud/cli-config${query}`, { method: "GET" });
+  }
+
+  /** Save and deliver one CLI's model/MCP selection and custom providers to the runtime host daemon. */
+  async updateCliConfig(
+    selection: {
+      models: string[];
+      mcps: string[];
+      custom_providers?: CliCustomProviderInput[];
+    },
+    cli?: string,
+  ): Promise<CliConfigResponse> {
+    return this.fetch("/api/rdcloud/cli-config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cli, ...selection }),
+    });
+  }
+
+  /** Remove only the gateway-managed entries from one CLI's config. */
+  async revokeCliConfig(cli?: string): Promise<CliConfigResponse> {
+    const query = cli ? `?cli=${encodeURIComponent(cli)}` : "";
+    return this.fetch(`/api/rdcloud/cli-config${query}`, { method: "DELETE" });
   }
 
   async logout(): Promise<void> {

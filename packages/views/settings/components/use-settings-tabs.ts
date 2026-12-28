@@ -20,6 +20,7 @@ import {
   Settings,
   SlidersHorizontal,
   Tags,
+  Terminal,
   User,
   Users,
   Workflow,
@@ -180,6 +181,11 @@ export function useVisibleSettingsTabs({
                 ? [entry("voice-input", t(($) => $.page.tabs.voice_input), Mic)]
                 : []),
               entry("tokens", t(($) => $.page.tabs.tokens), KeyRound),
+              entry(
+                "terminal-cli",
+                t(($) => $.page.tabs.terminal_cli),
+                Terminal,
+              ),
             ],
           },
         ],

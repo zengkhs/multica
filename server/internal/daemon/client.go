@@ -219,7 +219,7 @@ func daemonHTTPClientCapabilities() string {
 }
 
 func daemonCommonCapabilities() []string {
-	return []string{
+	caps := []string{
 		protocol.DaemonCapabilityForceRecheckV1,
 		protocol.DaemonCapabilitySkillBundlesV1,
 		protocol.DaemonCapabilityCoalescedCommentsV1,
@@ -237,6 +237,7 @@ func daemonCommonCapabilities() []string {
 		protocol.DaemonCapabilityGithubStarV1,
 		protocol.DaemonCapabilityFirstTurnIssueV1,
 	}
+	return append(caps, configurableCLICapabilities()...)
 }
 
 // SetToken sets the auth token for authenticated requests.

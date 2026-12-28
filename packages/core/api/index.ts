@@ -13,6 +13,12 @@ export {
 } from "./client";
 export type {
   ApiClientOptions,
+  CliConfigResponse,
+  CliCustomProviderInput,
+  CliCustomProviderModel,
+  CliCustomProviderView,
+  OpencodeConfigResponse,
+  RuntimeCLIOption,
   SessionEndReason,
   ClientRuntimeSnapshot,
   ClientUsageRequest,

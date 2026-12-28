@@ -577,6 +577,7 @@ type Daemon struct {
 	githubStar             *githubStarService
 	githubStarClaiming     map[string]bool
 	githubStarClaimAgain   map[string]bool
+	opencodeConfigInFlight sync.Map // runtimeID:version -> struct{}, coalesces duplicate applies
 	logger                 *slog.Logger
 
 	// gitCALastErr is the last applyGitCACerts failure, so a persistent one
@@ -5397,7 +5398,7 @@ func (d *Daemon) handleHeartbeatActions(ctx context.Context, runtimeID string, r
 	if resp == nil {
 		return
 	}
-	if resp.PendingRestart != nil || resp.PendingUpdate != nil || resp.PendingModelList != nil || resp.PendingLocalSkills != nil || resp.PendingLocalSkillImport != nil {
+	if resp.PendingRestart != nil || resp.PendingUpdate != nil || resp.PendingModelList != nil || resp.PendingLocalSkills != nil || resp.PendingLocalSkillImport != nil || resp.PendingCliConfig != nil {
 		d.logger.Debug("heartbeat: pending actions",
 			"runtime_id", runtimeID,
 			"restart", resp.PendingRestart != nil,
@@ -5405,7 +5406,11 @@ func (d *Daemon) handleHeartbeatActions(ctx context.Context, runtimeID string, r
 			"model_list", resp.PendingModelList != nil,
 			"local_skills", resp.PendingLocalSkills != nil,
 			"local_skill_import", resp.PendingLocalSkillImport != nil,
+			"cli_config", resp.PendingCliConfig != nil,
 		)
+	}
+	if resp.PendingCliConfig != nil {
+		go d.handleCliConfig(ctx, runtimeID, *resp.PendingCliConfig)
 	}
 	if resp.PendingRestart != nil {
 		go d.handleRestart(runtimeID, *resp.PendingRestart)

@@ -122,6 +122,11 @@ const (
 	// read and comment scan (MUL-11514). The server only reads and renders the
 	// issue for daemons that say so; an older one would drop it unread.
 	DaemonCapabilityFirstTurnIssueV1 = "first-turn-issue-v1"
+	// DaemonCapabilityConfigurableCLIOpencodeV1 advertises that this runtime
+	// host actually ships the opencode CLI plus its opencode-config.mjs helper.
+	// Without it the server must not offer opencode as configurable in the UI
+	// or push pending CLI config to the host.
+	DaemonCapabilityConfigurableCLIOpencodeV1 = "cli-opencode-v1"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"
@@ -627,6 +632,41 @@ type DaemonHeartbeatAckPayload struct {
 	// that don't know this field silently ignore it (standard JSON behavior)
 	// and fall back to the singular PendingLocalSkillImport above.
 	PendingLocalSkillImports []DaemonHeartbeatPendingLocalSkillImport `json:"pending_local_skill_imports,omitempty"`
+	// PendingCliConfig asks a runtime-host daemon to (re)write one CLI's
+	// gateway config from the user's saved selection. Cli identifies the
+	// target CLI adapter; empty Models and Mcps means "revoke the entries
+	// that adapter wrote".
+	PendingCliConfig *DaemonHeartbeatPendingCliConfig `json:"pending_cli_config,omitempty"`
+}
+
+// DaemonHeartbeatPendingCliConfig describes a one-click CLI configuration
+// change for a runtime-host daemon. Version matches the server-side row; the
+// daemon echoes it back in its result report so a stale apply can never
+// overwrite a newer confirmation.
+type DaemonHeartbeatPendingCliConfig struct {
+	Cli             string                    `json:"cli"`
+	Version         int64                     `json:"version"`
+	Models          []string                  `json:"models"`
+	Mcps            []string                  `json:"mcps"`
+	CustomProviders []DaemonCliCustomProvider `json:"custom_providers,omitempty"`
+}
+
+// DaemonCliCustomProvider is a user-defined OpenAI-compatible model provider
+// that the CLI helper writes into the CLI's own config alongside the managed
+// gateway provider. APIKey travels only over the authenticated heartbeat to
+// the user's own runtime host and is never echoed back to browsers.
+type DaemonCliCustomProvider struct {
+	Name    string                 `json:"name"`
+	Label   string                 `json:"label,omitempty"`
+	BaseURL string                 `json:"base_url"`
+	APIKey  string                 `json:"api_key,omitempty"`
+	Models  []DaemonCliCustomModel `json:"models"`
+}
+
+// DaemonCliCustomModel is one model exposed by a custom provider.
+type DaemonCliCustomModel struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
 }
 
 // HeartbeatStatusRuntimeGone is the ack Status used when the runtime row no

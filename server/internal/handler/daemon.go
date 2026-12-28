@@ -1844,6 +1844,7 @@ func (h *Handler) daemonHeartbeatSingle(w http.ResponseWriter, r *http.Request, 
 	ack, m, err := h.processHeartbeat(r.Context(), runtimeID, req.DaemonHeartbeatRequestPayload, redisRound)
 	if err == nil && ack != nil {
 		ack.PendingRestart = h.Restarts.heartbeat(r.Context(), beat, uuidToString(rt.ID), redisRound)
+		h.attachPendingOpencodeConfig(r.Context(), ack, runtimeID)
 	}
 	probeModelMs = m.ProbeModelMs
 	popModelMs = m.PopModelMs
@@ -1882,6 +1883,9 @@ func (h *Handler) daemonHeartbeatSingle(w http.ResponseWriter, r *http.Request, 
 	}
 	if len(ack.PendingLocalSkillImports) > 0 {
 		resp["pending_local_skill_imports"] = ack.PendingLocalSkillImports
+	}
+	if ack.PendingCliConfig != nil {
+		resp["pending_cli_config"] = ack.PendingCliConfig
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -2001,6 +2005,7 @@ func (h *Handler) daemonHeartbeatBatch(w http.ResponseWriter, r *http.Request, r
 			continue
 		}
 		ack.PendingRestart = h.Restarts.heartbeat(ctx, beats[j], entry.canonicalID, round)
+		h.attachPendingOpencodeConfig(ctx, ack, entry.canonicalID)
 		ack.RuntimeID = entry.sentID
 		// Capabilities describe the WebSocket connection; the single HTTP
 		// form never sent them either.
@@ -2077,6 +2082,7 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 	ack, _, err := h.processHeartbeat(ctx, runtimeID, req, redisRound)
 	if err == nil && ack != nil {
 		ack.PendingRestart = h.Restarts.heartbeat(ctx, beat, runtimeID, redisRound)
+		h.attachPendingOpencodeConfig(ctx, ack, runtimeID)
 	}
 	return ack, err
 }
