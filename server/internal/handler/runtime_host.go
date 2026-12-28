@@ -94,6 +94,17 @@ const (
 	// touches at start and hourly thereafter. Cleanup reads its mtime instead of
 	// walking the cache tree, so a tick stays O(buckets).
 	runtimeHostCacheStamp = ".multica-cache-used"
+
+	// k8sRuntimeHostLabelKey marks runtime-host pods (and only them) so the
+	// hostname topology-spread constraint can count peer hosts per node.
+	k8sRuntimeHostLabelKey = "multica.runtime-host"
+	// Default pod requests for runtime hosts. Without requests the scheduler
+	// books a host pod as zero-cost, so LeastAllocated keeps choosing the same
+	// node forever; modest requests are enough to make placement account for
+	// hosts without throttling toolchain builds (no default limits: a tight
+	// limit would OOM agent builds).
+	k8sRuntimeHostDefaultCPURequest    = "100m"
+	k8sRuntimeHostDefaultMemoryRequest = "256Mi"
 )
 
 // RuntimeHostMount is a bind mount attached to a host container. Source is an
@@ -330,6 +341,15 @@ type K8sDriver struct {
 	// hosts on nodes with verified registry access, mirroring the docker
 	// driver's single-host placement). Nil schedules anywhere.
 	NodeSelector map[string]string
+	// Resources are the container requests/limits applied to every host pod.
+	// Requests make the scheduler's LeastAllocated scoring see the host's
+	// footprint, so hosts stop piling onto whichever node is least loaded by
+	// other workloads. Nil omits the field (scheduler books the pod as free).
+	Resources *k8sResourceRequirements
+	// SpreadHosts adds a soft hostname topology-spread constraint so host pods
+	// are distributed across nodes even when resource scoring ties. Soft
+	// (ScheduleAnyway) keeps provisioning working on a single-node cluster.
+	SpreadHosts bool
 	// waitTimeout bounds the pod-scheduling wait inside EnsureContainer.
 	// Zero selects runtimeHostK8sWaitTimeout; tests shorten it.
 	waitTimeout time.Duration
@@ -475,10 +495,31 @@ type k8sHostAlias struct {
 }
 
 type k8sContainer struct {
-	Name         string           `json:"name"`
-	Image        string           `json:"image"`
-	Env          []k8sEnvVar      `json:"env,omitempty"`
-	VolumeMounts []k8sVolumeMount `json:"volumeMounts,omitempty"`
+	Name         string                   `json:"name"`
+	Image        string                   `json:"image"`
+	Env          []k8sEnvVar              `json:"env,omitempty"`
+	VolumeMounts []k8sVolumeMount         `json:"volumeMounts,omitempty"`
+	Resources    *k8sResourceRequirements `json:"resources,omitempty"`
+}
+
+// k8sResourceRequirements mirrors the PodSpec resources block. Keys are
+// resource names ("cpu", "memory"), values are Kubernetes quantities.
+type k8sResourceRequirements struct {
+	Requests map[string]string `json:"requests,omitempty"`
+	Limits   map[string]string `json:"limits,omitempty"`
+}
+
+type k8sLabelSelector struct {
+	MatchLabels map[string]string `json:"matchLabels,omitempty"`
+}
+
+// k8sTopologySpreadConstraint mirrors the PodSpec topologySpreadConstraints
+// entry used to spread runtime hosts across nodes.
+type k8sTopologySpreadConstraint struct {
+	MaxSkew           int32             `json:"maxSkew"`
+	TopologyKey       string            `json:"topologyKey"`
+	WhenUnsatisfiable string            `json:"whenUnsatisfiable"`
+	LabelSelector     *k8sLabelSelector `json:"labelSelector,omitempty"`
 }
 
 type k8sPodCreate struct {
@@ -489,11 +530,12 @@ type k8sPodCreate struct {
 		Labels map[string]string `json:"labels,omitempty"`
 	} `json:"metadata"`
 	Spec struct {
-		RestartPolicy string            `json:"restartPolicy"`
-		Containers    []k8sContainer    `json:"containers"`
-		Volumes       []k8sVolume       `json:"volumes,omitempty"`
-		HostAliases   []k8sHostAlias    `json:"hostAliases,omitempty"`
-		NodeSelector  map[string]string `json:"nodeSelector,omitempty"`
+		RestartPolicy             string                        `json:"restartPolicy"`
+		Containers                []k8sContainer                `json:"containers"`
+		Volumes                   []k8sVolume                   `json:"volumes,omitempty"`
+		HostAliases               []k8sHostAlias                `json:"hostAliases,omitempty"`
+		NodeSelector              map[string]string             `json:"nodeSelector,omitempty"`
+		TopologySpreadConstraints []k8sTopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 	} `json:"spec"`
 }
 
@@ -543,6 +585,61 @@ func k8sNodeSelector(raw string) map[string]string {
 	return out
 }
 
+// configureK8sDriverFromEnv applies the scheduling knobs shared by the
+// primary and fallback K8s drivers:
+//
+//	MULTICA_RUNTIME_HOST_K8S_NODE_SELECTOR  pin hosts to matching nodes
+//	MULTICA_RUNTIME_HOST_K8S_CPU_REQUEST    requests.cpu    (default 100m)
+//	MULTICA_RUNTIME_HOST_K8S_CPU_LIMIT      limits.cpu      (default unset)
+//	MULTICA_RUNTIME_HOST_K8S_MEMORY_REQUEST requests.memory (default 256Mi)
+//	MULTICA_RUNTIME_HOST_K8S_MEMORY_LIMIT   limits.memory   (default unset)
+//	MULTICA_RUNTIME_HOST_K8S_SPREAD         spread hosts across nodes (default on; 0/off disables)
+func configureK8sDriverFromEnv(d *K8sDriver) {
+	d.NodeSelector = k8sNodeSelector(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NODE_SELECTOR"))
+	d.Resources = k8sRuntimeHostResourcesFromEnv()
+	d.SpreadHosts = runtimeHostK8sSpreadFromEnv(os.Getenv("MULTICA_RUNTIME_HOST_K8S_SPREAD"))
+}
+
+// k8sRuntimeHostResourcesFromEnv builds the host pod resources block. An
+// empty request falls back to the modest default so the scheduler accounts
+// for the pod; an empty limit is omitted (no throttling / OOM cap).
+func k8sRuntimeHostResourcesFromEnv() *k8sResourceRequirements {
+	req := map[string]string{}
+	if v := strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_CPU_REQUEST")); v != "" {
+		req["cpu"] = v
+	} else {
+		req["cpu"] = k8sRuntimeHostDefaultCPURequest
+	}
+	if v := strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_MEMORY_REQUEST")); v != "" {
+		req["memory"] = v
+	} else {
+		req["memory"] = k8sRuntimeHostDefaultMemoryRequest
+	}
+	limits := map[string]string{}
+	if v := strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_CPU_LIMIT")); v != "" {
+		limits["cpu"] = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_MEMORY_LIMIT")); v != "" {
+		limits["memory"] = v
+	}
+	res := &k8sResourceRequirements{Requests: req}
+	if len(limits) > 0 {
+		res.Limits = limits
+	}
+	return res
+}
+
+// runtimeHostK8sSpreadFromEnv parses MULTICA_RUNTIME_HOST_K8S_SPREAD. Spread
+// is on by default (the pre-spread behaviour pinned every host to whichever
+// node scored least loaded); 0/false/off disables it.
+func runtimeHostK8sSpreadFromEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "off", "no", "disabled":
+		return false
+	}
+	return true
+}
+
 func (d *K8sDriver) removePod(ctx context.Context, name string) error {
 	status, body, err := d.do(ctx, http.MethodDelete, d.podPath(name)+"?propagation=Background", nil)
 	if err != nil {
@@ -566,10 +663,25 @@ func (d *K8sDriver) EnsureContainer(ctx context.Context, spec RuntimeHostContain
 	if pod.Metadata.Labels == nil {
 		pod.Metadata.Labels = map[string]string{}
 	}
+	if d.SpreadHosts {
+		// The spread constraint counts pods by this label; make sure the pod
+		// carries it even when the caller did not set it.
+		if pod.Metadata.Labels[k8sRuntimeHostLabelKey] == "" {
+			pod.Metadata.Labels[k8sRuntimeHostLabelKey] = "true"
+		}
+		pod.Spec.TopologySpreadConstraints = []k8sTopologySpreadConstraint{{
+			MaxSkew:           1,
+			TopologyKey:       "kubernetes.io/hostname",
+			WhenUnsatisfiable: "ScheduleAnyway",
+			LabelSelector: &k8sLabelSelector{MatchLabels: map[string]string{
+				k8sRuntimeHostLabelKey: "true",
+			}},
+		}}
+	}
 	pod.Spec.RestartPolicy = "Never"
 	pod.Spec.HostAliases = k8sHostAliases(spec.ExtraHosts)
 	pod.Spec.NodeSelector = d.NodeSelector
-	c := k8sContainer{Name: "runtime-host", Image: spec.Image}
+	c := k8sContainer{Name: "runtime-host", Image: spec.Image, Resources: d.Resources}
 	for _, e := range spec.Env {
 		name, value, _ := strings.Cut(e, "=")
 		c.Env = append(c.Env, k8sEnvVar{Name: name, Value: value})
@@ -768,7 +880,7 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 			os.Getenv("MULTICA_RUNTIME_HOST_K8S_TOKEN"),
 			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NAMESPACE")),
 		)
-		driverImpl.(*K8sDriver).NodeSelector = k8sNodeSelector(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NODE_SELECTOR"))
+		configureK8sDriverFromEnv(driverImpl.(*K8sDriver))
 	default:
 		slog.Warn("runtime host provisioning disabled: unknown driver", "driver", driver)
 		return nil
@@ -784,7 +896,7 @@ func NewRuntimeHostProvisionerFromEnv(h *Handler) *RuntimeHostProvisioner {
 			os.Getenv("MULTICA_RUNTIME_HOST_K8S_TOKEN"),
 			strings.TrimSpace(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NAMESPACE")),
 		)
-		fallback.(*K8sDriver).NodeSelector = k8sNodeSelector(os.Getenv("MULTICA_RUNTIME_HOST_K8S_NODE_SELECTOR"))
+		configureK8sDriverFromEnv(fallback.(*K8sDriver))
 		fallbackName = "k8s"
 	case "k8s":
 		fallback = NewDockerDriver(os.Getenv("MULTICA_RUNTIME_HOST_SOCKET"))

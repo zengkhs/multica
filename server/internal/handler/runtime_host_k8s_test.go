@@ -331,6 +331,120 @@ func TestK8sNodeSelectorParsing(t *testing.T) {
 	}
 }
 
+func TestK8sDriverResourcesAndSpread(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+	d.Resources = &k8sResourceRequirements{
+		Requests: map[string]string{"cpu": "100m", "memory": "256Mi"},
+		Limits:   map[string]string{"memory": "2Gi"},
+	}
+	d.SpreadHosts = true
+
+	spec := RuntimeHostContainerSpec{Name: "multica-host-5555-eeee", Image: "img:1"}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+	api.mu.Lock()
+	pod := api.pods[spec.Name]
+	api.mu.Unlock()
+
+	container := pod["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	res, ok := container["resources"].(map[string]any)
+	if !ok {
+		t.Fatalf("container.resources missing: %v", container)
+	}
+	req := res["requests"].(map[string]any)
+	if req["cpu"] != "100m" || req["memory"] != "256Mi" {
+		t.Errorf("requests = %v, want cpu=100m memory=256Mi", req)
+	}
+	lim := res["limits"].(map[string]any)
+	if lim["memory"] != "2Gi" || len(lim) != 1 {
+		t.Errorf("limits = %v, want memory=2Gi only", lim)
+	}
+
+	constraints, ok := pod["spec"].(map[string]any)["topologySpreadConstraints"].([]any)
+	if !ok || len(constraints) != 1 {
+		t.Fatalf("topologySpreadConstraints = %v, want 1 entry", pod["spec"].(map[string]any)["topologySpreadConstraints"])
+	}
+	c := constraints[0].(map[string]any)
+	if c["maxSkew"].(float64) != 1 || c["topologyKey"] != "kubernetes.io/hostname" || c["whenUnsatisfiable"] != "ScheduleAnyway" {
+		t.Errorf("constraint = %v", c)
+	}
+	sel := c["labelSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if sel["multica.runtime-host"] != "true" {
+		t.Errorf("spread labelSelector = %v", sel)
+	}
+	labels := pod["metadata"].(map[string]any)["labels"].(map[string]any)
+	if labels["multica.runtime-host"] != "true" {
+		t.Errorf("spread label should be ensured on the pod, labels = %v", labels)
+	}
+}
+
+func TestK8sDriverSchedulingOmittedWhenDisabled(t *testing.T) {
+	api := newFakeK8sAPIServer()
+	srv := httptest.NewServer(http.HandlerFunc(api.handler))
+	defer srv.Close()
+	d := testK8sDriver(t, srv)
+
+	spec := RuntimeHostContainerSpec{Name: "multica-host-6666-ffff", Image: "img:1"}
+	if err := d.EnsureContainer(context.Background(), spec); err != nil {
+		t.Fatalf("EnsureContainer: %v", err)
+	}
+	api.mu.Lock()
+	pod := api.pods[spec.Name]
+	api.mu.Unlock()
+	podSpec := pod["spec"].(map[string]any)
+	if _, ok := podSpec["topologySpreadConstraints"]; ok {
+		t.Errorf("spread constraint should be omitted when SpreadHosts is off: %v", podSpec["topologySpreadConstraints"])
+	}
+	container := podSpec["containers"].([]any)[0].(map[string]any)
+	if _, ok := container["resources"]; ok {
+		t.Errorf("resources should be omitted when nil: %v", container["resources"])
+	}
+}
+
+func TestK8sRuntimeHostResourcesFromEnv(t *testing.T) {
+	for _, k := range []string{
+		"MULTICA_RUNTIME_HOST_K8S_CPU_REQUEST", "MULTICA_RUNTIME_HOST_K8S_CPU_LIMIT",
+		"MULTICA_RUNTIME_HOST_K8S_MEMORY_REQUEST", "MULTICA_RUNTIME_HOST_K8S_MEMORY_LIMIT",
+	} {
+		t.Setenv(k, "")
+	}
+	got := k8sRuntimeHostResourcesFromEnv()
+	if got.Requests["cpu"] != "100m" || got.Requests["memory"] != "256Mi" {
+		t.Errorf("default requests = %v, want cpu=100m memory=256Mi", got.Requests)
+	}
+	if got.Limits != nil {
+		t.Errorf("default limits should be unset, got %v", got.Limits)
+	}
+
+	t.Setenv("MULTICA_RUNTIME_HOST_K8S_CPU_REQUEST", "250m")
+	t.Setenv("MULTICA_RUNTIME_HOST_K8S_MEMORY_REQUEST", "1Gi")
+	t.Setenv("MULTICA_RUNTIME_HOST_K8S_CPU_LIMIT", "2")
+	t.Setenv("MULTICA_RUNTIME_HOST_K8S_MEMORY_LIMIT", "4Gi")
+	got = k8sRuntimeHostResourcesFromEnv()
+	if got.Requests["cpu"] != "250m" || got.Requests["memory"] != "1Gi" {
+		t.Errorf("overridden requests = %v", got.Requests)
+	}
+	if got.Limits["cpu"] != "2" || got.Limits["memory"] != "4Gi" {
+		t.Errorf("overridden limits = %v", got.Limits)
+	}
+}
+
+func TestRuntimeHostK8sSpreadFromEnv(t *testing.T) {
+	cases := map[string]bool{
+		"": true, "on": true, "1": true, "true": true,
+		"0": false, "off": false, "OFF": false, "false": false, "disabled": false,
+	}
+	for raw, want := range cases {
+		if got := runtimeHostK8sSpreadFromEnv(raw); got != want {
+			t.Errorf("runtimeHostK8sSpreadFromEnv(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
 func TestK8sDriverCachePVC(t *testing.T) {
 	api := newFakeK8sAPIServer()
 	srv := httptest.NewServer(http.HandlerFunc(api.handler))
