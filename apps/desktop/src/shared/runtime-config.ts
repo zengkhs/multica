@@ -13,11 +13,13 @@ export type RuntimeConfigResult =
   | { ok: true; config: RuntimeConfig }
   | { ok: false; error: RuntimeConfigError };
 
+// 研发云内网自托管部署的默认服务器（定制版打包固化，避免新装客户端默认连
+// 公网 multica.ai）。单机仍可通过 ~/.multica/desktop.json 覆盖为其他地址。
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = Object.freeze({
   schemaVersion: 1,
-  apiUrl: "https://api.multica.ai",
-  wsUrl: "wss://api.multica.ai/ws",
-  appUrl: "https://multica.ai",
+  apiUrl: "http://192.168.28.177:30808",
+  wsUrl: "ws://192.168.28.177:30808/ws",
+  appUrl: "http://192.168.28.177:30300",
 });
 
 const LOCAL_DEV_RUNTIME_CONFIG: RuntimeConfig = Object.freeze({
