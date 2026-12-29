@@ -5,6 +5,7 @@ import { useMemo } from "react";
 import {
   Bell,
   Blocks,
+  Cloud,
   CreditCard,
   Download,
   FolderGit2,
@@ -185,6 +186,11 @@ export function useVisibleSettingsTabs({
                 "terminal-cli",
                 t(($) => $.page.tabs.terminal_cli),
                 Terminal,
+              ),
+              entry(
+                "external-model-api",
+                t(($) => $.page.tabs.external_model_api),
+                Cloud,
               ),
             ],
           },

@@ -75,7 +75,7 @@ const (
 	runtimeHostDefaultNetwork = "multica-runtime-net"
 	// The vendor CLI exposes its models under the built-in "codefree" provider
 	// id; a custom provider id is not registered by the CLI's config loader.
-	runtimeHostDefaultModel = "codefree/Qwen3.8-27B-TokenPlan"
+	runtimeHostDefaultModel = "codefree/Qwen4-35B-A3B-TokenPlan"
 	// HTTPS port of the co-located gateway's signed vendor facade.
 	runtimeHostFacadePort = "8443"
 
@@ -1657,10 +1657,18 @@ func (h *Handler) touchRuntimeHostTaskActivity(ctx context.Context, runtimeID pg
 // transaction: a gateway failure rolls the whole exchange back, leaving the
 // secret unconsumed for a retry.
 func (p *RuntimeHostProvisioner) registerGatewayKey(ctx context.Context, userID pgtype.UUID, virtualKey, vendorHost string) error {
+	return p.registerGatewayKeyWithKind(ctx, userID, virtualKey, vendorHost, "runtime")
+}
+
+// registerGatewayKeyWithKind upserts one virtual key for (user_id, kind) on the
+// credential gateway. "runtime" is the per-user host key; "external" is the
+// OpenAI-compatible model API key exposed to external tools.
+func (p *RuntimeHostProvisioner) registerGatewayKeyWithKind(ctx context.Context, userID pgtype.UUID, virtualKey, vendorHost, kind string) error {
 	body, err := json.Marshal(map[string]string{
 		"virtual_key": virtualKey,
 		"user_id":     uuidToString(userID),
 		"vendor_host": vendorHost,
+		"kind":        kind,
 	})
 	if err != nil {
 		return err
@@ -1690,7 +1698,13 @@ func (p *RuntimeHostProvisioner) registerGatewayKey(ctx context.Context, userID 
 // the gateway stores user_id UNIQUE. Idempotent — a missing user is still 200 —
 // so the best-effort call is safe to repeat.
 func (p *RuntimeHostProvisioner) deregisterGatewayKey(ctx context.Context, userID pgtype.UUID) error {
-	body, err := json.Marshal(map[string]string{"user_id": uuidToString(userID)})
+	return p.deregisterGatewayKeyWithKind(ctx, userID, "runtime")
+}
+
+// deregisterGatewayKeyWithKind retires only one key kind, so reclaiming a
+// runtime host never revokes the user's external model API key.
+func (p *RuntimeHostProvisioner) deregisterGatewayKeyWithKind(ctx context.Context, userID pgtype.UUID, kind string) error {
+	body, err := json.Marshal(map[string]string{"user_id": uuidToString(userID), "kind": kind})
 	if err != nil {
 		return err
 	}

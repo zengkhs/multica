@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -44,6 +45,46 @@ func TestListProjects(t *testing.T) {
 	}
 	if page.Items[0].ID != "105799" || page.Items[0].DisplayName != "株洲智慧环卫" || page.Items[0].CompanyName != "智慧城市事业部" {
 		t.Errorf("first project = %+v", page.Items[0])
+	}
+}
+
+func TestListActiveProjectsWithSubs(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"0","message":"","totalDataCount":3,"pageNo":1,"data":[
+			{"projectId":"44024","projectName":"zjncsybxmj","projectDisplayName":"智慧城市事业部项目集","projectStatus":"actived",
+			 "subs":[{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫","projectStatus":"actived"}]},
+			{"projectId":"105800","projectName":"child","projectDisplayName":"子项目","projectStatus":"actived",
+			 "parentProjectId":"44024","parentProjectName":"zjncsybxmj","parentProjectDisplayName":"智慧城市事业部项目集"}
+		]}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	page, err := c.ListActiveProjectsWithSubs(context.Background(), "智慧", "actived", 2, 20)
+	if err != nil {
+		t.Fatalf("ListActiveProjectsWithSubs: %v", err)
+	}
+	if gotPath != "/api/usercenterbackend/srdefadmin/v1/list-projects-with-subs" {
+		t.Errorf("path = %q", gotPath)
+	}
+	if !strings.Contains(gotQuery, "pageNum=2") || !strings.Contains(gotQuery, "pageDataCount=20") ||
+		!strings.Contains(gotQuery, "projectStatus=actived") || !strings.Contains(gotQuery, "projectDisplayName=") {
+		t.Errorf("query = %q", gotQuery)
+	}
+	if page.Total != 3 || page.Page != 1 || len(page.Items) != 3 {
+		t.Fatalf("page = %+v", page)
+	}
+	if page.Items[1].ID != "105799" || page.Items[1].ParentID != "44024" || page.Items[1].ParentDisplayName != "智慧城市事业部项目集" {
+		t.Errorf("flattened sub = %+v", page.Items[1])
+	}
+	if _, err := c.ListActiveProjectsWithSubs(context.Background(), "", "", 1, 100); err != nil {
+		t.Fatalf("pageSize over 50 should be capped: %v", err)
+	}
+	if !strings.Contains(gotQuery, "pageDataCount=50") {
+		t.Errorf("pageSize cap query = %q", gotQuery)
 	}
 }
 

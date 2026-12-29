@@ -98,13 +98,19 @@ func (c *Client) callAPI(ctx context.Context, method, path string, query url.Val
 
 // ── Projects ────────────────────────────────────────────────────────────────
 
-// Project is one 研发云 project the external account can see.
+// Project is one 研发云 project the external account can see. Status and
+// parent fields are populated by list-projects-with-subs; list-projects-by-user
+// only returns the identity fields.
 type Project struct {
-	ID          string `json:"projectId"`
-	Name        string `json:"projectName"`
-	DisplayName string `json:"projectDisplayName"`
-	CompanyName string `json:"companyName"`
-	ParentID    string `json:"parentProjectId"`
+	ID                string    `json:"projectId"`
+	Name              string    `json:"projectName"`
+	DisplayName       string    `json:"projectDisplayName"`
+	CompanyName       string    `json:"companyName"`
+	ParentID          string    `json:"parentProjectId"`
+	ParentName        string    `json:"parentProjectName"`
+	ParentDisplayName string    `json:"parentProjectDisplayName"`
+	Status            string    `json:"projectStatus"`
+	Subs              []Project `json:"subs"`
 }
 
 // ProjectPage is one page of ListProjects.
@@ -140,6 +146,73 @@ func (c *Client) ListProjects(ctx context.Context, page, pageSize int) (ProjectP
 	if outPage == 0 {
 		outPage = page
 	}
+	return ProjectPage{Items: items, Total: total, Page: outPage}, nil
+}
+
+// ListActiveProjectsWithSubs lists projects and their sub-projects visible to
+// the capability-open account (list-projects-with-subs). Unlike
+// list-projects-by-user it carries projectStatus and parentProjectId metadata
+// and supports filtering by status and display name. Nested subs are flattened
+// into the returned slice; the platform caps pageDataCount at 50.
+func (c *Client) ListActiveProjectsWithSubs(ctx context.Context, projectDisplayName, status string, page, pageSize int) (ProjectPage, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 || pageSize > 50 {
+		pageSize = 50
+	}
+	if status == "" {
+		status = "actived"
+	}
+	q := url.Values{
+		"pageNum":       {strconv.Itoa(page)},
+		"pageDataCount": {strconv.Itoa(pageSize)},
+		"projectStatus": {status},
+	}
+	if s := strings.TrimSpace(projectDisplayName); s != "" {
+		q.Set("projectDisplayName", s)
+	}
+	var rows []Project
+	env, err := c.callAPI(ctx, http.MethodGet, "/api/usercenterbackend/srdefadmin/v1/list-projects-with-subs", q, nil, &rows)
+	if err != nil {
+		return ProjectPage{}, err
+	}
+	total := env.TotalDataCount
+	if total == 0 {
+		total = len(rows)
+	}
+	outPage := env.PageNo
+	if outPage == 0 {
+		outPage = page
+	}
+	items := make([]Project, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	var flatten func(projects []Project)
+	flatten = func(projects []Project) {
+		for _, p := range projects {
+			if p.ID != "" && seen[p.ID] {
+				continue
+			}
+			if p.ID != "" {
+				seen[p.ID] = true
+			}
+			subs := p.Subs
+			p.Subs = nil
+			items = append(items, p)
+			for i := range subs {
+				if subs[i].ParentID == "" {
+					subs[i].ParentID = p.ID
+				}
+				if subs[i].ParentDisplayName == "" {
+					subs[i].ParentDisplayName = p.DisplayName
+				}
+			}
+			if len(subs) > 0 {
+				flatten(subs)
+			}
+		}
+	}
+	flatten(rows)
 	return ProjectPage{Items: items, Total: total, Page: outPage}, nil
 }
 

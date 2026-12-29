@@ -846,6 +846,19 @@ export interface CliConfigResponse {
 
 export type OpencodeConfigResponse = CliConfigResponse;
 
+/** External OpenAI-compatible model API access (own virtual key, separate from the runtime host). */
+export interface ExternalModelAPIResponse {
+  enabled: boolean;
+  base_url: string;
+  models: string[];
+  has_key: boolean;
+  key_mask?: string;
+  /** Plaintext key, returned only once when generated or rotated. */
+  virtual_key?: string;
+  created_at?: string;
+  rate_limit_per_minute: number;
+}
+
 /** Response header carrying the plan's enforced dashboard history limit. */
 export const DASHBOARD_HISTORY_LIMIT_HEADER = "X-Dashboard-History-Limit-Days";
 
@@ -1749,6 +1762,35 @@ export class ApiClient {
   async revokeCliConfig(cli?: string): Promise<CliConfigResponse> {
     const query = cli ? `?cli=${encodeURIComponent(cli)}` : "";
     return this.fetch(`/api/rdcloud/cli-config${query}`, { method: "DELETE" });
+  }
+
+  /** Query an OpenAI-compatible provider's /models endpoint server-side. */
+  async fetchCustomProviderModels(input: {
+    base_url: string;
+    api_key?: string;
+    provider_name?: string;
+    cli?: string;
+  }): Promise<{ models: CliCustomProviderModel[]; truncated?: boolean }> {
+    return this.fetch("/api/rdcloud/cli-config/provider-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+  }
+
+  /** External OpenAI-compatible model API endpoint, models, and masked key state. */
+  async getExternalModelAPI(): Promise<ExternalModelAPIResponse> {
+    return this.fetch("/api/rdcloud/external-model-api", { method: "GET" });
+  }
+
+  /** Create or rotate the caller's external virtual key; plaintext returned once. */
+  async rotateExternalModelAPI(): Promise<ExternalModelAPIResponse> {
+    return this.fetch("/api/rdcloud/external-model-api/rotate", { method: "POST" });
+  }
+
+  /** Revoke only the caller's external virtual key (runtime host key is untouched). */
+  async revokeExternalModelAPI(): Promise<ExternalModelAPIResponse> {
+    return this.fetch("/api/rdcloud/external-model-api", { method: "DELETE" });
   }
 
   async logout(): Promise<void> {
@@ -6982,7 +7024,7 @@ export class ApiClient {
     );
   }
 
-  /** 研发云 projects visible to the deployment's capability-open account. */
+  /** Active 研发云 projects visible to the signed-in user. */
   async listRdcloudProjects(
     workspaceId: string,
     connectionId: string,

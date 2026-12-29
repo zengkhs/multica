@@ -266,3 +266,29 @@ func TestOpencodeConfigSaveAndRevokeWithDB(t *testing.T) {
 		t.Fatalf("revoked response = %+v", out)
 	}
 }
+
+func TestParseCustomProviderModelIDs(t *testing.T) {
+	raw := []json.RawMessage{
+		json.RawMessage(`{"id":"gpt-4o","display_name":"GPT-4o"}`),
+		json.RawMessage(`{"id":"gpt-4o","name":"duplicate"}`),
+		json.RawMessage(`"deepseek-chat"`),
+		json.RawMessage(`{"id":""}`),
+	}
+	got := parseCustomProviderModelIDs(raw)
+	if len(got) != 2 || got[0].ID != "gpt-4o" || got[0].Name != "GPT-4o" || got[1].ID != "deepseek-chat" {
+		t.Fatalf("models = %+v", got)
+	}
+}
+
+func TestBlockedProviderHost(t *testing.T) {
+	for _, host := range []string{"localhost", "127.0.0.1", "169.254.169.254", "[::1]", "0.0.0.0"} {
+		if !blockedProviderHost(host) {
+			t.Fatalf("expected blocked: %s", host)
+		}
+	}
+	for _, host := range []string{"api.openai.com", "10.10.40.102", "192.168.28.177"} {
+		if blockedProviderHost(host) {
+			t.Fatalf("unexpectedly blocked: %s", host)
+		}
+	}
+}

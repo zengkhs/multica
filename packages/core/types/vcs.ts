@@ -58,12 +58,15 @@ export interface ConnectVCSResponse extends VCSConnection {
   webhook_secret: string;
 }
 
-/** A 研发云 project visible to the deployment's capability-open account. */
+/** An active 研发云 project visible to the signed-in user. */
 export interface RdcloudProject {
   id: string;
   name: string;
   display_name: string;
   company_name?: string;
+  parent_project_id?: string;
+  parent_project_display_name?: string;
+  status?: string;
 }
 
 export interface ListRdcloudProjectsResponse {

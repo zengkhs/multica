@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -48,6 +49,9 @@ const (
 	cliConfigMaxProviderAPIKey    = 1024
 	cliConfigMaxProviderModelName = 128
 	cliConfigReservedProviderID   = "multica-gateway"
+	customProviderModelsMaxBody   = 8 << 10
+	customProviderModelsMaxResult = 1 << 20
+	customProviderModelsTimeout   = 15 * time.Second
 )
 
 var cliCustomProviderNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -250,6 +254,7 @@ type gatewayCatalog struct {
 		Name string `json:"name"`
 	} `json:"servers"`
 	CatalogError string `json:"catalog_error"`
+	ModelsError  string `json:"models_error"`
 }
 
 // fetchGatewayCatalog asks the co-located credential gateway for the models
@@ -373,6 +378,12 @@ func (h *Handler) opencodeConfigPayload(ctx context.Context, userID pgtype.UUID,
 	}
 	if cat.CatalogError != "" {
 		out.CatalogError = cat.CatalogError
+	}
+	if cat.ModelsError != "" {
+		if out.CatalogError != "" {
+			out.CatalogError += "; "
+		}
+		out.CatalogError += "models unavailable: " + cat.ModelsError
 	}
 	return out, nil
 }
@@ -823,4 +834,186 @@ func (h *Handler) ReportOpencodeConfigResult(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// customProviderModelsRequest is sent by the Settings UI's "Fetch models"
+// button. It proxies GET <base_url>/models server-side so the browser neither
+// needs CORS access nor exposes the user's API key to cross-origin endpoints.
+type customProviderModelsRequest struct {
+	BaseURL      string `json:"base_url"`
+	APIKey       string `json:"api_key"`
+	ProviderName string `json:"provider_name"`
+	CLI          string `json:"cli"`
+}
+
+type customProviderModelsResponse struct {
+	Models    []cliCustomProviderModel `json:"models"`
+	Truncated bool                     `json:"truncated,omitempty"`
+}
+
+// blockedProviderHost blocks loopback/link-local/metadata targets while still
+// allowing private LAN endpoints (common for self-hosted model gateways).
+func blockedProviderHost(host string) bool {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	if h == "localhost" || h == "metadata.google.internal" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func parseCustomProviderModelIDs(raw []json.RawMessage) []cliCustomProviderModel {
+	out := make([]cliCustomProviderModel, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		var id, name string
+		if err := json.Unmarshal(item, &id); err == nil {
+			// OpenAI-compatible providers usually return objects; accept bare strings too.
+		} else {
+			var obj struct {
+				ID          string `json:"id"`
+				Name        string `json:"name"`
+				DisplayName string `json:"display_name"`
+			}
+			if err := json.Unmarshal(item, &obj); err != nil {
+				continue
+			}
+			id, name = obj.ID, obj.Name
+			if name == "" {
+				name = obj.DisplayName
+			}
+		}
+		id = strings.TrimSpace(id)
+		name = strings.TrimSpace(name)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, cliCustomProviderModel{ID: id, Name: name})
+	}
+	return out
+}
+
+// FetchCustomProviderModels queries an OpenAI-compatible /models endpoint and
+// returns the model IDs for the Settings UI to fill into the provider form.
+// When api_key is blank and provider_name is set, the stored key is reused.
+func (h *Handler) FetchCustomProviderModels(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	var in customProviderModelsRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, customProviderModelsMaxBody)).Decode(&in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	base := strings.TrimSpace(in.BaseURL)
+	apiKey := strings.TrimSpace(in.APIKey)
+
+	if h.DB != nil && in.ProviderName != "" && (base == "" || apiKey == "") {
+		cli := strings.TrimSpace(in.CLI)
+		if cli == "" {
+			cli = cliConfigDefault
+		}
+		_, saved, _, _, _, _, err := h.loadOpencodeConfigRow(r.Context(), parseUUID(userID), cli)
+		if err == nil {
+			for _, p := range saved {
+				if p.Name != in.ProviderName {
+					continue
+				}
+				if base == "" {
+					base = p.BaseURL
+				}
+				if apiKey == "" {
+					apiKey = p.APIKey
+				}
+				break
+			}
+		}
+	}
+
+	if base == "" || len(base) > cliConfigMaxProviderBaseURL {
+		writeError(w, http.StatusBadRequest, "invalid base_url")
+		return
+	}
+	if len(apiKey) > cliConfigMaxProviderAPIKey {
+		writeError(w, http.StatusBadRequest, "api_key too long")
+		return
+	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeError(w, http.StatusBadRequest, "base_url must be an http(s) URL")
+		return
+	}
+	if blockedProviderHost(u.Hostname()) {
+		writeError(w, http.StatusBadRequest, "base_url host is not allowed")
+		return
+	}
+
+	modelsURL := *u
+	modelsURL.Path = strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(modelsURL.Path, "/models") {
+		modelsURL.Path += "/models"
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, modelsURL.String(), nil)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid models URL")
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	client := &http.Client{
+		Timeout: customProviderModelsTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to reach the provider's models endpoint")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		msg := strings.TrimSpace(string(detail))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream returned %d: %s", resp.StatusCode, msg))
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, customProviderModelsMaxResult))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to read the models response")
+		return
+	}
+	var payload struct {
+		Data   []json.RawMessage `json:"data"`
+		Models []json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		writeError(w, http.StatusBadGateway, "provider returned invalid JSON for /models")
+		return
+	}
+	items := payload.Data
+	if len(items) == 0 {
+		items = payload.Models
+	}
+	models := parseCustomProviderModelIDs(items)
+	if len(models) == 0 {
+		writeError(w, http.StatusBadGateway, "provider returned no models")
+		return
+	}
+	out := customProviderModelsResponse{Models: models}
+	if len(models) > cliConfigMaxProviderModels {
+		out.Models = models[:cliConfigMaxProviderModels]
+		out.Truncated = true
+	}
+	writeJSON(w, http.StatusOK, out)
 }

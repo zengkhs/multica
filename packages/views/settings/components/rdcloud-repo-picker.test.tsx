@@ -98,7 +98,7 @@ describe("RdcloudRepoPicker", () => {
       project_id: "105799",
       search: "",
       page: 1,
-      page_size: 50,
+      page_size: 100,
     });
 
     // A repository already in the workspace is checked and cannot be toggled.
@@ -145,7 +145,7 @@ describe("RdcloudRepoPicker", () => {
         project_id: "200001",
         search: "",
         page: 1,
-        page_size: 50,
+        page_size: 100,
       }),
     );
   });
@@ -163,8 +163,110 @@ describe("RdcloudRepoPicker", () => {
         project_id: "105799",
         search: "oms",
         page: 1,
-        page_size: 50,
+        page_size: 100,
       }),
     );
+  });
+
+  it("groups child projects under their parent and supports project search", async () => {
+    mockListProjects.mockResolvedValue({
+      projects: [
+        { id: "44024", name: "zjncsybxmj", display_name: "智慧城市事业部项目集", status: "actived" },
+        {
+          id: "105799",
+          name: "zzzhhw",
+          display_name: "株洲智慧环卫",
+          parent_project_id: "44024",
+          parent_project_display_name: "智慧城市事业部项目集",
+          status: "actived",
+        },
+        { id: "200001", name: "zj", display_name: "住建-泛行业应用", status: "actived" },
+      ],
+      total: 3,
+      page: 1,
+    });
+    const user = userEvent.setup();
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await screen.findByText("zzzhhw/oms-hw");
+
+    await user.click(document.getElementById("rdcloud-project")!);
+    expect(
+      await screen.findByRole("option", { name: "└ 株洲智慧环卫" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "住建-泛行业应用" }),
+    ).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Search projects"), "株洲");
+    expect(
+      screen.queryByRole("option", { name: "住建-泛行业应用" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "└ 株洲智慧环卫" }),
+    ).toBeInTheDocument();
+  });
+
+  it("debounces repository search and loads additional pages", async () => {
+    const user = userEvent.setup({ delay: 0 });
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await screen.findByText("zzzhhw/oms-hw");
+    expect(mockListRepositories).toHaveBeenCalledTimes(1);
+
+    await user.type(screen.getByLabelText("Search repositories"), "oms");
+    // Typing several characters within the debounce window fires only one request.
+    expect(mockListRepositories).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockListRepositories).toHaveBeenCalledTimes(2));
+  });
+
+  it("loads the next page of repositories on demand", async () => {
+    mockListRepositories
+      .mockResolvedValueOnce({
+        repositories: [
+          {
+            id: 477819,
+            full_name: "zzzhhw/iotc",
+            name: "iotc",
+            display_name: "iotc",
+            project_id: 105799,
+            clone_url: EXISTING_URL,
+          },
+        ],
+        total: 2,
+        page: 1,
+        page_count: 2,
+      })
+      .mockResolvedValueOnce({
+        repositories: [
+          {
+            id: 477820,
+            full_name: "zzzhhw/oms-hw",
+            name: "oms-hw",
+            display_name: "oms-hw",
+            project_id: 105799,
+            clone_url: "https://code.srdcloud.cn/zzzhhw/oms-hw.git",
+          },
+        ],
+        total: 2,
+        page: 2,
+        page_count: 2,
+      });
+    const user = userEvent.setup();
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    expect(await screen.findByText("zzzhhw/iotc")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("zzzhhw/oms-hw")).toBeInTheDocument();
+    expect(mockListRepositories).toHaveBeenLastCalledWith("ws-1", "conn-1", {
+      project_id: "105799",
+      search: "",
+      page: 2,
+      page_size: 100,
+    });
   });
 });

@@ -17,6 +17,7 @@ export type {
   CliCustomProviderInput,
   CliCustomProviderModel,
   CliCustomProviderView,
+  ExternalModelAPIResponse,
   OpencodeConfigResponse,
   RuntimeCLIOption,
   SessionEndReason,

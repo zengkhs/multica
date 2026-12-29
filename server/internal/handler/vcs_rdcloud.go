@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -21,10 +23,13 @@ import (
 // current user's permissions.
 
 type rdcloudProjectResponse struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	CompanyName string `json:"company_name,omitempty"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	DisplayName       string `json:"display_name"`
+	CompanyName       string `json:"company_name,omitempty"`
+	ParentID          string `json:"parent_project_id,omitempty"`
+	ParentDisplayName string `json:"parent_project_display_name,omitempty"`
+	Status            string `json:"status,omitempty"`
 }
 
 type rdcloudProjectListResponse struct {
@@ -135,16 +140,45 @@ func (h *Handler) rdcloudActingCredential(w http.ResponseWriter, r *http.Request
 	return cred, true
 }
 
+const rdcloudActiveProjectsPageSize = 50
+const rdcloudActiveProjectsMaxPages = 100
+
+// activeRdcloudProjects walks the capability-open active-project catalog
+// (list-projects-with-subs) to obtain status and parent/child metadata. It is
+// used only to annotate and filter the acting user's own membership, never to
+// widen visibility.
+func activeRdcloudProjects(ctx context.Context, client *srdcloud.Client) (map[string]srdcloud.Project, error) {
+	active := make(map[string]srdcloud.Project)
+	for page := 1; page <= rdcloudActiveProjectsMaxPages; page++ {
+		result, err := client.ListActiveProjectsWithSubs(ctx, "", "actived", page, rdcloudActiveProjectsPageSize)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range result.Items {
+			active[p.ID] = p
+		}
+		if len(result.Items) == 0 || page*rdcloudActiveProjectsPageSize >= result.Total {
+			break
+		}
+	}
+	return active, nil
+}
+
 // ListRdcloudProjects (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/projects)
-// lists the 研发云 projects the signed-in user is a member of. The
-// capability-open account only signs the request; visibility is the current
-// user's own project membership.
+// lists the 研发云 active projects the signed-in user is a member of. The
+// capability-open account signs the request and supplies status/parent metadata,
+// but visibility stays scoped to the current user's own project membership.
 func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.loadRdcloudConnection(w, r); !ok {
 		return
 	}
 	cred, ok := h.rdcloudActingCredential(w, r)
 	if !ok {
+		return
+	}
+	cacheKey := "projects:" + cred.RdcloudUserID
+	if cached, ok := rdcloudBrowseCache.get(cacheKey); ok {
+		writeJSON(w, http.StatusOK, cached)
 		return
 	}
 	client := h.srdcloudAPI()
@@ -158,20 +192,67 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 		writeRdcloudAPIError(w, "list 研发云 projects", err)
 		return
 	}
+	active, activeErr := activeRdcloudProjects(r.Context(), client)
+	if activeErr != nil {
+		// The capability-open account may lack project-center authorization for
+		// some orgs. Keep the user's own membership usable rather than failing
+		// the whole picker; only status/parent enrichment is lost.
+		slog.Warn("rdcloud: list active projects failed, falling back to user membership", "err", activeErr)
+	}
+	out := buildRdcloudProjectResponse(projects, active, activeErr)
+	rdcloudBrowseCache.set(cacheKey, out, rdcloudProjectsCacheTTL)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// buildRdcloudProjectResponse intersects the acting user's project membership
+// with the capability-open active-project catalog. When the catalog is
+// unavailable it falls back to the user's membership (filtering explicit
+// "closed" rows) so browsing still works with degraded metadata.
+func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]srdcloud.Project, activeErr error) rdcloudProjectListResponse {
 	out := rdcloudProjectListResponse{
 		Projects: make([]rdcloudProjectResponse, 0, len(projects)),
-		Total:    len(projects),
 		Page:     1,
 	}
 	for _, p := range projects {
+		if activeErr == nil {
+			meta, ok := active[p.ID]
+			if !ok {
+				continue
+			}
+			if meta.Status != "" && meta.Status != "actived" {
+				continue
+			}
+			if meta.DisplayName != "" {
+				p.DisplayName = meta.DisplayName
+			}
+			p.ParentID = meta.ParentID
+			p.ParentDisplayName = meta.ParentDisplayName
+			p.Status = meta.Status
+		} else if strings.EqualFold(p.Status, "closed") {
+			continue
+		}
 		out.Projects = append(out.Projects, rdcloudProjectResponse{
-			ID:          p.ID,
-			Name:        p.Name,
-			DisplayName: p.DisplayName,
-			CompanyName: p.CompanyName,
+			ID:                p.ID,
+			Name:              p.Name,
+			DisplayName:       p.DisplayName,
+			CompanyName:       p.CompanyName,
+			ParentID:          p.ParentID,
+			ParentDisplayName: p.ParentDisplayName,
+			Status:            p.Status,
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	sort.Slice(out.Projects, func(i, j int) bool {
+		a, b := out.Projects[i], out.Projects[j]
+		if a.ParentDisplayName != b.ParentDisplayName {
+			return a.ParentDisplayName < b.ParentDisplayName
+		}
+		if a.DisplayName != b.DisplayName {
+			return a.DisplayName < b.DisplayName
+		}
+		return a.ID < b.ID
+	})
+	out.Total = len(out.Projects)
+	return out
 }
 
 // ListRdcloudRepositories (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/repositories?project_id=)
@@ -192,7 +273,14 @@ func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request
 		return
 	}
 	page, size := parsePageParams(r, 20, 100)
-	result, err := h.srdcloudAPI().ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, r.URL.Query().Get("search"))
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	cacheKey := "repos:" + cred.RdcloudUserID + "\x00" + projectID + "\x00" +
+		strconv.Itoa(page) + "\x00" + strconv.Itoa(size) + "\x00" + search
+	if cached, ok := rdcloudBrowseCache.get(cacheKey); ok {
+		writeJSON(w, http.StatusOK, cached)
+		return
+	}
+	result, err := h.srdcloudAPI().ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, search)
 	if err != nil {
 		writeRdcloudAPIError(w, "list 研发云 repositories", err)
 		return
@@ -215,5 +303,6 @@ func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request
 			CloneURL:    repo.CloneURL(),
 		})
 	}
+	rdcloudBrowseCache.set(cacheKey, out, rdcloudRepositoriesCacheTTL)
 	writeJSON(w, http.StatusOK, out)
 }

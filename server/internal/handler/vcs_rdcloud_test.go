@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,9 +21,13 @@ import (
 // withRdcloudBrowsingAPI swaps in a mock capability-open client for one test.
 func withRdcloudBrowsingAPI(t *testing.T, srvURL string) {
 	t.Helper()
+	rdcloudBrowseCache.clear()
 	prev := testHandler.SrdcloudAPI
 	testHandler.SrdcloudAPI = srdcloud.NewClient(srdcloud.Config{BaseURL: srvURL, Account: "acct", Secret: "sec"})
-	t.Cleanup(func() { testHandler.SrdcloudAPI = prev })
+	t.Cleanup(func() {
+		testHandler.SrdcloudAPI = prev
+		rdcloudBrowseCache.clear()
+	})
 }
 
 func withRdcloudSecretBox(t *testing.T, box *secretbox.Box) {
@@ -89,6 +94,13 @@ func TestListRdcloudProjects_UsesActingUserMembership(t *testing.T) {
 			_, _ = io.WriteString(w, `{"code":"0","data":[{"companyName":"智慧城市事业部","projects":[
 				{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫"}
 			]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-with-subs"):
+			if r.URL.Query().Get("projectStatus") != "actived" {
+				t.Errorf("projectStatus = %q, want actived", r.URL.Query().Get("projectStatus"))
+			}
+			_, _ = io.WriteString(w, `{"code":"0","data":[
+				{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫","projectStatus":"actived"}
+			]}`)
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
@@ -108,8 +120,82 @@ func TestListRdcloudProjects_UsesActingUserMembership(t *testing.T) {
 	if len(resp.Projects) != 1 || resp.Projects[0].ID != "105799" || resp.Total != 1 {
 		t.Fatalf("projects = %+v", resp)
 	}
-	if len(calls) != 2 || !strings.Contains(calls[0], "/list-by-users") || !strings.Contains(calls[1], "/list-projects-by-user?userAccount=zhangsan") {
+	if len(calls) != 3 || !strings.Contains(calls[0], "/list-by-users") ||
+		!strings.Contains(calls[1], "/list-projects-by-user?userAccount=zhangsan") ||
+		!strings.Contains(calls[2], "/list-projects-with-subs") {
 		t.Errorf("calls = %v", calls)
+	}
+}
+
+func TestListRdcloudProjects_ActiveOnlyWithParentMetadataAndCache(t *testing.T) {
+	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
+		t.Skip("database not available")
+	}
+	box := rdcloudTestBox(t)
+	withRdcloudSecretBox(t, box)
+	userID := seedRdcloudIdentity(t, box, "browse-active@example.com", "98765",
+		"access", "refresh", time.Now().Add(time.Hour).UTC(), time.Now().UTC())
+	ws := dbfx.Workspace(t, "Browse Active WS", "rdcloud-active-"+uuid.NewString()[:8])
+	connID := seedRdcloudConnection(t, box, ws)
+
+	var upstreamCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/list-by-users"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"userId":"98765","userAccount":"zhangsan"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-by-user"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"companyName":"智慧城市事业部","projects":[
+				{"projectId":"44024","projectName":"zjncsybxmj","projectDisplayName":"智慧城市事业部项目集"},
+				{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫"},
+				{"projectId":"999999","projectName":"closed","projectDisplayName":"已关闭项目"},
+				{"projectId":"62920","projectName":"noauth","projectDisplayName":"无外部账号授权项目"}
+			]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-with-subs"):
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":2,"pageNo":1,"data":[
+				{"projectId":"44024","projectName":"zjncsybxmj","projectDisplayName":"智慧城市事业部项目集","projectStatus":"actived"},
+				{"projectId":"105799","projectName":"zzzhhw","projectDisplayName":"株洲智慧环卫","projectStatus":"actived",
+				 "parentProjectId":"44024","parentProjectDisplayName":"智慧城市事业部项目集"}
+			]}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	withRdcloudBrowsingAPI(t, srv.URL)
+
+	request := func() rdcloudProjectListResponse {
+		rec := httptest.NewRecorder()
+		testHandler.ListRdcloudProjects(rec, rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/projects"))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+		}
+		var resp rdcloudProjectListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return resp
+	}
+
+	resp := request()
+	if resp.Total != 2 || len(resp.Projects) != 2 {
+		t.Fatalf("projects = %+v", resp)
+	}
+	if resp.Projects[0].ID != "44024" || resp.Projects[0].Status != "actived" {
+		t.Errorf("parent project = %+v", resp.Projects[0])
+	}
+	if resp.Projects[1].ID != "105799" || resp.Projects[1].ParentID != "44024" ||
+		resp.Projects[1].ParentDisplayName != "智慧城市事业部项目集" {
+		t.Errorf("child project = %+v", resp.Projects[1])
+	}
+	if upstreamCalls != 3 {
+		t.Fatalf("upstreamCalls = %d, want 3", upstreamCalls)
+	}
+	// Second read is served from the short TTL cache.
+	second := request()
+	if second.Total != 2 || upstreamCalls != 3 {
+		t.Fatalf("cache miss: resp=%+v upstreamCalls=%d", second, upstreamCalls)
 	}
 }
 
@@ -189,5 +275,54 @@ func TestListRdcloudRepositories_UnlinkedIdentityRejected(t *testing.T) {
 		rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/repositories?project_id=105799"))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d body = %s, want 403 for unlinked identity", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBuildRdcloudProjectResponse_ActiveIntersection(t *testing.T) {
+	membership := []srdcloud.Project{
+		{ID: "44024", Name: "zjncsybxmj", DisplayName: "智慧城市事业部项目集"},
+		{ID: "105799", Name: "zzzhhw", DisplayName: "株洲智慧环卫"},
+		{ID: "999999", Name: "closed", DisplayName: "已关闭项目"},
+		{ID: "62920", Name: "noauth", DisplayName: "无外部账号授权项目"},
+	}
+	active := map[string]srdcloud.Project{
+		"44024":  {ID: "44024", Status: "actived", DisplayName: "智慧城市事业部项目集"},
+		"105799": {ID: "105799", Status: "actived", DisplayName: "株洲智慧环卫", ParentID: "44024", ParentDisplayName: "智慧城市事业部项目集"},
+		"999999": {ID: "999999", Status: "closed", DisplayName: "已关闭项目"},
+		"888888": {ID: "888888", Status: "actived", DisplayName: "仅外部账号可见项目"},
+	}
+	out := buildRdcloudProjectResponse(membership, active, nil)
+	if out.Total != 2 || len(out.Projects) != 2 {
+		t.Fatalf("projects = %+v", out)
+	}
+	if out.Projects[0].ID != "44024" || out.Projects[0].Status != "actived" {
+		t.Errorf("parent = %+v", out.Projects[0])
+	}
+	if out.Projects[1].ID != "105799" || out.Projects[1].ParentID != "44024" ||
+		out.Projects[1].ParentDisplayName != "智慧城市事业部项目集" {
+		t.Errorf("child = %+v", out.Projects[1])
+	}
+}
+
+func TestBuildRdcloudProjectResponse_DegradedCatalog(t *testing.T) {
+	membership := []srdcloud.Project{
+		{ID: "105799", DisplayName: "株洲智慧环卫"},
+		{ID: "999999", DisplayName: "已关闭项目", Status: "closed"},
+	}
+	out := buildRdcloudProjectResponse(membership, nil, errors.New("catalog unavailable"))
+	if out.Total != 1 || len(out.Projects) != 1 || out.Projects[0].ID != "105799" {
+		t.Fatalf("degraded projects = %+v", out)
+	}
+}
+
+func TestRdcloudBrowseCache_TTL(t *testing.T) {
+	cache := newRdcloudBrowseTTLCache()
+	cache.set("k", "v", 20*time.Millisecond)
+	if got, ok := cache.get("k"); !ok || got != "v" {
+		t.Fatalf("get = %v, %v", got, ok)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if _, ok := cache.get("k"); ok {
+		t.Fatal("expired entry should not be returned")
 	}
 }

@@ -18,6 +18,7 @@ import { PreferencesTab } from "./preferences-tab";
 import { AppearanceTab } from "./appearance-tab";
 import { TokensTab } from "./tokens-tab";
 import { TerminalCliTab } from "./terminal-cli-tab";
+import { ExternalModelAPITab } from "./external-model-api-tab";
 import { WorkspaceTab } from "./workspace-tab";
 import { MembersTab } from "./members-tab";
 import { CodeTab } from "./code-tab";
@@ -109,6 +110,8 @@ function renderTabContent(
       return <TokensTab />;
     case "terminal-cli":
       return <TerminalCliTab />;
+    case "external-model-api":
+      return <ExternalModelAPITab />;
     case "workspace":
       return <WorkspaceTab />;
     case "members":

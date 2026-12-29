@@ -2118,9 +2118,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Get("/api/rdcloud/cli-config", h.GetMyOpencodeConfig)
 		r.Put("/api/rdcloud/cli-config", h.UpdateMyOpencodeConfig)
 		r.Delete("/api/rdcloud/cli-config", h.RevokeMyOpencodeConfig)
+		r.Post("/api/rdcloud/cli-config/provider-models", h.FetchCustomProviderModels)
 		r.Get("/api/rdcloud/opencode-config", h.GetMyOpencodeConfig)
 		r.Put("/api/rdcloud/opencode-config", h.UpdateMyOpencodeConfig)
 		r.Delete("/api/rdcloud/opencode-config", h.RevokeMyOpencodeConfig)
+		// External OpenAI-compatible model API access (Scheme A): key is scoped
+		// to the caller and separate from the runtime host's virtual key.
+		r.Get("/api/rdcloud/external-model-api", h.GetMyExternalModelAPI)
+		r.Post("/api/rdcloud/external-model-api/rotate", h.RotateMyExternalModelAPI)
+		r.Delete("/api/rdcloud/external-model-api", h.RevokeMyExternalModelAPI)
 		// A task token authenticates as its runtime owner whoever triggered
 		// the run. The profile is who the person is, so changing it needs that
 		// owner behind the run (RequireSelf) or a human credential; the other

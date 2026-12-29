@@ -17,12 +17,18 @@ import {
   DialogTitle,
 } from "@multica/ui/components/ui/dialog";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@multica/ui/components/ui/select";
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@multica/ui/components/ui/popover";
+import {
+  Command,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@multica/ui/components/ui/command";
+import { CheckIcon, ChevronDownIcon } from "@multica/ui/icons";
 import { useWorkspaceId } from "@multica/core/hooks";
 import { useCurrentWorkspace } from "@multica/core/paths";
 import { workspaceKeys } from "@multica/core/workspace/queries";
@@ -35,12 +41,54 @@ import type {
 } from "@multica/core/types";
 import { useT } from "../../i18n";
 
-const REPOSITORY_PAGE_SIZE = 50;
+const REPOSITORY_PAGE_SIZE = 100;
+const REPOSITORY_SEARCH_DEBOUNCE_MS = 250;
+
+type ProjectGroup = {
+  key: string;
+  title: string;
+  projects: RdcloudProject[];
+};
+
+function projectLabel(project: RdcloudProject): string {
+  return project.display_name || project.name || project.id;
+}
+
+function groupProjects(projects: RdcloudProject[]): ProjectGroup[] {
+  const groups = new Map<string, ProjectGroup>();
+  for (const project of projects) {
+    const key = project.parent_project_id || project.id;
+    const title = project.parent_project_display_name || projectLabel(project);
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, title, projects: [] };
+      groups.set(key, group);
+    }
+    group.projects.push(project);
+  }
+  for (const group of groups.values()) {
+    group.projects.sort((a, b) => {
+      if (a.id === group.key) return -1;
+      if (b.id === group.key) return 1;
+      return projectLabel(a).localeCompare(projectLabel(b), "zh-Hans");
+    });
+  }
+  return [...groups.values()].sort((a, b) => a.title.localeCompare(b.title, "zh-Hans"));
+}
+
+function filterProjects(projects: RdcloudProject[], query: string): RdcloudProject[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return projects;
+  return projects.filter((project) =>
+    [project.display_name, project.name, project.parent_project_display_name, project.id]
+      .some((value) => value?.toLowerCase().includes(q)),
+  );
+}
 
 /**
- * Picks 研发云 repositories from the projects the deployment's capability-open
- * account can see and adds the chosen clone URLs to the workspace repo list.
- * Repositories already present (same URL) are shown as added and skipped.
+ * Picks active 研发云 repositories from the projects the signed-in user belongs
+ * to and adds the chosen clone URLs to the workspace repo list. Repositories
+ * already present (same URL) are shown as added and skipped.
  */
 export function RdcloudRepoPicker({
   connectionId,
@@ -59,9 +107,15 @@ export function RdcloudRepoPicker({
   const [projects, setProjects] = useState<RdcloudProject[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectId, setProjectId] = useState("");
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [projectSearch, setProjectSearch] = useState("");
   const [repositories, setRepositories] = useState<RdcloudRepository[]>([]);
   const [repositoriesLoading, setRepositoriesLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageCount, setPageCount] = useState(1);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selected, setSelected] = useState<Map<string, RdcloudRepository>>(new Map());
   const [saving, setSaving] = useState(false);
   const requestSeq = useRef(0);
@@ -74,13 +128,19 @@ export function RdcloudRepoPicker({
     setProjectsLoading(true);
     setSelected(new Map());
     setSearch("");
+    setDebouncedSearch("");
+    setProjectSearch("");
+    setProjectPickerOpen(false);
+    setRepositories([]);
+    setPage(1);
+    setPageCount(1);
     api
       .listRdcloudProjects(wsId, connectionId)
       .then((resp) => {
         if (cancelled) return;
         setProjects(resp.projects);
         // Always start from the first project of this connection: keeping the
-        // previous project id would leave the Select showing an id that is not
+        // previous project id would leave the picker showing an id that is not
         // in the new list (and fetch repositories for a foreign project).
         setProjectId(resp.projects[0]?.id ?? "");
       })
@@ -96,7 +156,15 @@ export function RdcloudRepoPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, connectionId, wsId]);
 
-  // Load repositories of the selected project, filtered by the search box.
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setDebouncedSearch(search.trim()),
+      REPOSITORY_SEARCH_DEBOUNCE_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  // Load repositories of the selected project, filtered by the debounced search.
   useEffect(() => {
     if (!open || !projectId) {
       setRepositories([]);
@@ -107,12 +175,16 @@ export function RdcloudRepoPicker({
     api
       .listRdcloudRepositories(wsId, connectionId, {
         project_id: projectId,
-        search,
+        search: debouncedSearch,
         page: 1,
         page_size: REPOSITORY_PAGE_SIZE,
       })
       .then((resp) => {
-        if (seq === requestSeq.current) setRepositories(resp.repositories);
+        if (seq === requestSeq.current) {
+          setRepositories(resp.repositories);
+          setPage(1);
+          setPageCount(resp.page_count || 1);
+        }
       })
       .catch(() => {
         if (seq === requestSeq.current) {
@@ -123,7 +195,7 @@ export function RdcloudRepoPicker({
         if (seq === requestSeq.current) setRepositoriesLoading(false);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, projectId, search, connectionId, wsId]);
+  }, [open, projectId, debouncedSearch, connectionId, wsId]);
 
   const existingURLs = useMemo(
     () =>
@@ -133,6 +205,12 @@ export function RdcloudRepoPicker({
     [workspace],
   );
 
+  const groupedProjects = useMemo(
+    () => groupProjects(filterProjects(projects, projectSearch)),
+    [projects, projectSearch],
+  );
+  const selectedProject = projects.find((project) => project.id === projectId);
+
   const toggle = (repository: RdcloudRepository, checked: boolean) => {
     setSelected((current) => {
       const next = new Map(current);
@@ -141,6 +219,32 @@ export function RdcloudRepoPicker({
       return next;
     });
   };
+
+  async function loadMore() {
+    if (!projectId || loadingMore || page >= pageCount) return;
+    const seq = requestSeq.current;
+    const nextPage = page + 1;
+    setLoadingMore(true);
+    try {
+      const resp = await api.listRdcloudRepositories(wsId, connectionId, {
+        project_id: projectId,
+        search: debouncedSearch,
+        page: nextPage,
+        page_size: REPOSITORY_PAGE_SIZE,
+      });
+      if (seq === requestSeq.current) {
+        setRepositories((current) => [...current, ...resp.repositories]);
+        setPage(nextPage);
+        setPageCount(resp.page_count || nextPage);
+      }
+    } catch {
+      if (seq === requestSeq.current) {
+        toast.error(t(($) => $.vcs.rdcloud_repositories_failed));
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function addSelected() {
     if (!workspace || selected.size === 0 || saving) return;
@@ -200,27 +304,67 @@ export function RdcloudRepoPicker({
         <div className="min-w-0 space-y-3">
           <div className="space-y-1.5">
             <Label htmlFor="rdcloud-project">{t(($) => $.vcs.rdcloud_project_label)}</Label>
-            <Select
-              items={projects.map((project) => ({
-                value: project.id,
-                label: project.display_name || project.name || project.id,
-              }))}
-              value={projectId}
-              onValueChange={(value) => {
-                if (value != null) setProjectId(String(value));
-              }}
-            >
-              <SelectTrigger id="rdcloud-project" className="w-full" disabled={projectsLoading}>
-                <SelectValue placeholder={t(($) => $.vcs.rdcloud_project_placeholder)} />
-              </SelectTrigger>
-              <SelectContent align="start" alignItemWithTrigger={false}>
-                {projects.map((project) => (
-                  <SelectItem key={project.id} value={project.id}>
-                    {project.display_name || project.name || project.id}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <Popover open={projectPickerOpen} onOpenChange={setProjectPickerOpen}>
+              <PopoverTrigger
+                id="rdcloud-project"
+                role="combobox"
+                disabled={projectsLoading}
+                className="flex h-8 w-full min-w-0 items-center justify-between gap-1.5 rounded-input border border-input bg-transparent px-2.5 py-2 text-body whitespace-nowrap transition-colors outline-none hover:border-ring/70 hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="min-w-0 truncate">
+                  {selectedProject
+                    ? projectLabel(selectedProject)
+                    : t(($) => $.vcs.rdcloud_project_placeholder)}
+                </span>
+                <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-72 max-w-[calc(100vw-2rem)] p-0">
+                <Command shouldFilter={false}>
+                  <CommandInput
+                    aria-label={t(($) => $.vcs.rdcloud_project_search_placeholder)}
+                    placeholder={t(($) => $.vcs.rdcloud_project_search_placeholder)}
+                    value={projectSearch}
+                    onValueChange={setProjectSearch}
+                  />
+                  <CommandList className="max-h-60">
+                    {groupedProjects.length === 0 ? (
+                      <p className="px-3 py-6 text-center text-caption text-muted-foreground">
+                        {t(($) => $.vcs.rdcloud_no_matching_projects)}
+                      </p>
+                    ) : (
+                      groupedProjects.map((group) => (
+                        <CommandGroup key={group.key} heading={group.title}>
+                          {group.projects.map((project) => {
+                            const isChild = project.id !== group.key;
+                            return (
+                              <CommandItem
+                                key={project.id}
+                                value={project.id}
+                                onSelect={() => {
+                                  setProjectId(project.id);
+                                  setProjectSearch("");
+                                  setProjectPickerOpen(false);
+                                }}
+                                className="min-w-0 gap-2"
+                              >
+                                <CheckIcon
+                                  className={`size-3.5 shrink-0 ${project.id === projectId ? "opacity-100" : "opacity-0"}`}
+                                />
+                                <span
+                                  className={`min-w-0 truncate ${isChild ? "pl-2 text-caption" : "font-medium"}`}
+                                >
+                                  {isChild ? `└ ${projectLabel(project)}` : projectLabel(project)}
+                                </span>
+                              </CommandItem>
+                            );
+                          })}
+                        </CommandGroup>
+                      ))
+                    )}
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
           </div>
           <Input
             aria-label={t(($) => $.vcs.rdcloud_search_placeholder)}
@@ -279,6 +423,18 @@ export function RdcloudRepoPicker({
               })
             )}
           </div>
+          {page < pageCount && !repositoriesLoading ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="w-full"
+              disabled={loadingMore}
+              onClick={() => void loadMore()}
+            >
+              {t(($) => $.vcs.rdcloud_load_more)}
+            </Button>
+          ) : null}
         </div>
         <DialogFooter>
           <Button
