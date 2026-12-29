@@ -492,6 +492,7 @@ export function TerminalCliTab() {
                                 </span>
                                 <Input
                                   value={provider.name}
+                                  // eslint-disable-next-line no-restricted-syntax -- technical example provider ID
                                   placeholder="my-provider"
                                   onChange={(event) =>
                                     updateProvider(index, { name: event.target.value })
@@ -504,6 +505,7 @@ export function TerminalCliTab() {
                                 </span>
                                 <Input
                                   value={provider.label}
+                                  // eslint-disable-next-line no-restricted-syntax -- example label matching the provider ID
                                   placeholder="My Provider"
                                   onChange={(event) =>
                                     updateProvider(index, { label: event.target.value })
@@ -546,6 +548,7 @@ export function TerminalCliTab() {
                                 <Textarea
                                   rows={3}
                                   value={provider.models_text}
+                                  // eslint-disable-next-line no-restricted-syntax -- technical example model IDs
                                   placeholder={"model-a\nmodel-b=Display Name"}
                                   onChange={(event) =>
                                     updateProvider(index, { models_text: event.target.value })
