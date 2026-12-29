@@ -85,8 +85,10 @@ const (
 	runtimeHostDefaultCacheTTL = 168 * time.Hour
 	// runtimeHostK8sWaitTimeout bounds how long EnsureContainer waits for a
 	// created pod to reach Running before reporting failure (the docker
-	// driver's start is synchronous; pod scheduling is not).
-	runtimeHostK8sWaitTimeout = 60 * time.Second
+	// driver's start is synchronous; pod scheduling is not). A cold pull of a
+	// ~2GB runtime-host image can take >90s on a busy node, so keep enough
+	// headroom to avoid a spurious failed-mark plus 5-minute retry backoff.
+	runtimeHostK8sWaitTimeout = 180 * time.Second
 	// runtimeHostCacheMountTarget is where the shared cache bucket appears
 	// inside the host container. The image's entrypoint reads MULTICA_CACHE_DIR.
 	runtimeHostCacheMountTarget = "/multica-cache"
