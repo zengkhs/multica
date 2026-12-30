@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/multica-ai/multica/server/internal/integrations/vcs"
@@ -143,6 +144,40 @@ func (h *Handler) rdcloudActingCredential(w http.ResponseWriter, r *http.Request
 
 const rdcloudActiveProjectsPageSize = 50
 const rdcloudActiveProjectsMaxPages = 100
+const rdcloudMaxTransientAttempts = 3
+
+func isTransientRdcloudAPIError(err error) bool {
+	var apiErr *srdcloud.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == http.StatusExpectationFailed ||
+			apiErr.Status == http.StatusTooManyRequests ||
+			apiErr.Status >= http.StatusInternalServerError
+	}
+	return true
+}
+
+// withRdcloudRetry retries transient upstream failures (gateway 417, 429,
+// 5xx, transport errors) before giving up. Business failures and 403s are
+// returned immediately so callers can decide how to scope visibility.
+func withRdcloudRetry[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	var zero T
+	var err error
+	for attempt := 0; attempt < rdcloudMaxTransientAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
+		var result T
+		result, err = fn()
+		if err == nil || !isTransientRdcloudAPIError(err) {
+			return result, err
+		}
+	}
+	return zero, err
+}
 
 // activeRdcloudProjects walks the capability-open active-project catalog
 // (list-projects-with-subs) to obtain status and parent/child metadata. It is
@@ -151,7 +186,9 @@ const rdcloudActiveProjectsMaxPages = 100
 func activeRdcloudProjects(ctx context.Context, client *srdcloud.Client) (map[string]srdcloud.Project, error) {
 	active := make(map[string]srdcloud.Project)
 	for page := 1; page <= rdcloudActiveProjectsMaxPages; page++ {
-		result, err := client.ListActiveProjectsWithSubs(ctx, "", "actived", page, rdcloudActiveProjectsPageSize)
+		result, err := withRdcloudRetry(ctx, func() (srdcloud.ProjectPage, error) {
+			return client.ListActiveProjectsWithSubs(ctx, "", "actived", page, rdcloudActiveProjectsPageSize)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -256,11 +293,12 @@ func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]
 	return out
 }
 
-const rdcloudProjectPermissionConcurrency = 8
+const rdcloudProjectPermissionConcurrency = 3
 
 // filterProjectsWithUserRepositories drops projects where the acting user has
-// no authorized repositories (searchAuthRepoListByUserId). This also hides
-// projects where the user still has membership but no code-repository access.
+// no authorized repositories (searchAuthRepoListByUserId). Only an explicit
+// successful empty result means no access; upstream errors must not hide
+// otherwise active projects.
 func filterProjectsWithUserRepositories(ctx context.Context, client *srdcloud.Client, userID string, projects []rdcloudProjectResponse) []rdcloudProjectResponse {
 	if len(projects) == 0 {
 		return projects
@@ -278,11 +316,13 @@ func filterProjectsWithUserRepositories(ctx context.Context, client *srdcloud.Cl
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			page, err := client.ListUserRepositories(ctx, id, userID, 1, 1, "")
+			page, err := withRdcloudRetry(ctx, func() (srdcloud.RepositoryPage, error) {
+				return client.ListUserRepositories(ctx, id, userID, 1, 1, "")
+			})
 			if err != nil {
-				slog.Warn("rdcloud: check user repository permission failed", "project", id, "err", err)
+				slog.Warn("rdcloud: check user repository permission failed, keeping project", "project", id, "err", err)
 			}
-			results <- check{id: id, allowed: err == nil && len(page.Items) > 0}
+			results <- check{id: id, allowed: err != nil || len(page.Items) > 0}
 		}(project.ID)
 	}
 	wg.Wait()

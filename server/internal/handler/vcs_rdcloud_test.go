@@ -215,6 +215,53 @@ func TestListRdcloudProjects_ActiveOnlyWithParentMetadataAndCache(t *testing.T) 
 	}
 }
 
+func TestListRdcloudProjects_TransientPermissionErrorKeepsProject(t *testing.T) {
+	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
+		t.Skip("database not available")
+	}
+	box := rdcloudTestBox(t)
+	withRdcloudSecretBox(t, box)
+	userID := seedRdcloudIdentity(t, box, "browse-transient@example.com", "98765",
+		"access", "refresh", time.Now().Add(time.Hour).UTC(), time.Now().UTC())
+	ws := dbfx.Workspace(t, "Browse Transient WS", "rdcloud-tr-"+uuid.NewString()[:8])
+	connID := seedRdcloudConnection(t, box, ws)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/list-by-users"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"userId":"98765","userAccount":"zhangsan"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-by-user"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"companyName":"智慧城市事业部","projects":[
+				{"projectId":"99687","projectName":"p1","projectDisplayName":"项目一"}
+			]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-with-subs"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[
+				{"projectId":"99687","projectName":"p1","projectDisplayName":"项目一","projectStatus":"actived"}
+			]}`)
+		case strings.HasSuffix(r.URL.Path, "/searchAuthRepoListByUserId"):
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	withRdcloudBrowsingAPI(t, srv.URL)
+
+	rec := httptest.NewRecorder()
+	testHandler.ListRdcloudProjects(rec, rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/projects"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var resp rdcloudProjectListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Total != 1 || len(resp.Projects) != 1 || resp.Projects[0].ID != "99687" {
+		t.Fatalf("transient API error should not hide active project: %+v", resp)
+	}
+}
+
 func TestListRdcloudProjects_ActiveCatalogFailureFailsClosed(t *testing.T) {
 	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
 		t.Skip("database not available")
