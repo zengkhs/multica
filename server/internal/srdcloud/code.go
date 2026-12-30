@@ -28,6 +28,9 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	if e.Status != http.StatusOK {
+		if e.Message != "" {
+			return fmt.Sprintf("srdcloud api: status %d: %s", e.Status, e.Message)
+		}
 		return fmt.Sprintf("srdcloud api: status %d", e.Status)
 	}
 	return fmt.Sprintf("srdcloud api: code %s: %s", e.Code, e.Message)
@@ -75,7 +78,38 @@ func (c *Client) callAPI(ctx context.Context, method, path string, query url.Val
 		return apiEnvelope{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return apiEnvelope{}, &APIError{Status: resp.StatusCode}
+		// Error bodies from the gateway wrap the platform message inside
+		// Detail (e.g. {"Status":417,"Detail":"{\"msg\":\"请求太频繁\",\"type\":\"apiLimit\"}"}).
+		// Surface only that short message, never the raw body or credentials.
+		msg := ""
+		var body struct {
+			Detail  string `json:"Detail"`
+			Msg     string `json:"msg"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(resp.Body, &body) == nil {
+			msg = strings.TrimSpace(body.Msg)
+			if msg == "" {
+				msg = strings.TrimSpace(body.Message)
+			}
+			if msg == "" && body.Detail != "" {
+				var nested struct {
+					Msg     string `json:"msg"`
+					Message string `json:"message"`
+					Type    string `json:"type"`
+				}
+				if json.Unmarshal([]byte(body.Detail), &nested) == nil {
+					msg = strings.TrimSpace(nested.Msg)
+					if msg == "" {
+						msg = strings.TrimSpace(nested.Message)
+					}
+					if nested.Type != "" && msg != "" {
+						msg += " (" + nested.Type + ")"
+					}
+				}
+			}
+		}
+		return apiEnvelope{}, &APIError{Status: resp.StatusCode, Message: msg}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(resp.Body, &env); err != nil {

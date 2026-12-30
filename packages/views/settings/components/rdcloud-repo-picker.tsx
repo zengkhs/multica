@@ -151,8 +151,8 @@ export function RdcloudRepoPicker({
         // in the new list (and fetch repositories for a foreign project).
         setProjectId(resp.projects[0]?.id ?? "");
       })
-      .catch(() => {
-        if (!cancelled) toast.error(t(($) => $.vcs.rdcloud_projects_failed));
+      .catch((e) => {
+        if (!cancelled) reportApiError(t(($) => $.vcs.rdcloud_projects_failed), e);
       })
       .finally(() => {
         if (!cancelled) setProjectsLoading(false);
@@ -193,9 +193,9 @@ export function RdcloudRepoPicker({
           setPageCount(resp.page_count || 1);
         }
       })
-      .catch(() => {
+      .catch((e) => {
         if (seq === requestSeq.current) {
-          toast.error(t(($) => $.vcs.rdcloud_repositories_failed));
+          reportApiError(t(($) => $.vcs.rdcloud_repositories_failed), e);
         }
       })
       .finally(() => {
@@ -224,6 +224,14 @@ export function RdcloudRepoPicker({
     setProjectPickerOpen(false);
   };
 
+  const reportApiError = (fallback: string, error: unknown) => {
+    const message = error instanceof Error ? error.message.trim() : "";
+    // Server messages are prefixed with "failed to <action>: "; show the
+    // upstream reason itself so users know what actually went wrong.
+    const detail = message.includes(": ") ? message.slice(message.indexOf(": ") + 2) : message;
+    toast.error(detail ? `${fallback}：${detail}` : fallback);
+  };
+
   const toggle = (repository: RdcloudRepository, checked: boolean) => {
     setSelected((current) => {
       const next = new Map(current);
@@ -250,9 +258,9 @@ export function RdcloudRepoPicker({
         setPage(nextPage);
         setPageCount(resp.page_count || nextPage);
       }
-    } catch {
+    } catch (e) {
       if (seq === requestSeq.current) {
-        toast.error(t(($) => $.vcs.rdcloud_repositories_failed));
+        reportApiError(t(($) => $.vcs.rdcloud_repositories_failed), e);
       }
     } finally {
       setLoadingMore(false);

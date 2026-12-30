@@ -110,13 +110,17 @@ func writeRdcloudAPIError(w http.ResponseWriter, action string, err error) {
 		writeFeatureDisabled(w, "srdcloud_not_configured", "研发云 capability-open API is not configured (SRDCLOUD_ACCOUNT / SRDCLOUD_SECRET unset)")
 		return
 	}
+	msg := "failed to " + action
 	var apiErr *srdcloud.APIError
 	if errors.As(err, &apiErr) {
 		slog.Warn("rdcloud: "+action+" failed", "status", apiErr.Status, "code", apiErr.Code)
+		if apiErr.Message != "" {
+			msg += ": " + apiErr.Message
+		}
 	} else {
 		slog.Warn("rdcloud: "+action+" failed", "err", err)
 	}
-	writeError(w, http.StatusBadGateway, "failed to "+action)
+	writeError(w, http.StatusBadGateway, msg)
 }
 
 // rdcloudActingCredential resolves the authenticated caller's 研发云 binding.

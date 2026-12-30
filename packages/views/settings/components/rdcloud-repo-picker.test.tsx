@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { renderWithI18n } from "../../test/i18n";
 
 const mockListProjects = vi.hoisted(() => vi.fn());
@@ -247,6 +248,18 @@ describe("RdcloudRepoPicker", () => {
         page: 1,
         page_size: 100,
       }),
+    );
+  });
+
+  it("surfaces the upstream error reason in the toast", async () => {
+    mockListProjects.mockRejectedValue(
+      new Error("failed to list active 研发云 projects: 请求太频繁 (apiLimit)"),
+    );
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Failed to load projects：请求太频繁 (apiLimit)"),
     );
   });
 
