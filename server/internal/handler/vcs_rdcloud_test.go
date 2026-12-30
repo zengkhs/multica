@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,11 +274,15 @@ func TestListRdcloudRepositories_UsesActingUserPermissions(t *testing.T) {
 		if r.Header.Get("account") != "acct" || r.Header.Get("authorization") == "" {
 			t.Errorf("missing capability-open signature: %v", r.Header)
 		}
-		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/list-projects-with-subs") {
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":0,"pageNo":1,"data":[]}`)
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/searchAuthRepoListByUserId") {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		w.Header().Set("Content-Type", "application/json")
+		gotQuery = r.URL.RawQuery
 		_, _ = io.WriteString(w, `{"code":"200","data":{"dataList":[{
 			"id":477819,"repositoryDisplayName":"iotc","repositoryName":"iotc","repoFullName":"zzzhhw/iotc",
 			"projId":105799,"gerritClusterUrl":"https://code.srdcloud.cn/","gitType":2
@@ -318,6 +324,10 @@ func TestListRdcloudRepositories_RetriesTransientRateLimit(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/list-projects-with-subs") {
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":0,"pageNo":1,"data":[]}`)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/searchAuthRepoListByUserId") {
 			calls++
 			if calls == 1 {
@@ -402,6 +412,144 @@ func TestBuildRdcloudProjectResponse_ExcludesUnknownAndClosedProjects(t *testing
 	out := buildRdcloudProjectResponse(membership, active)
 	if out.Total != 1 || len(out.Projects) != 1 || out.Projects[0].ID != "105799" {
 		t.Fatalf("projects = %+v", out)
+	}
+}
+
+func TestRdcloudProjectTreeIDs(t *testing.T) {
+	active := map[string]srdcloud.Project{
+		"99682":   {ID: "99682", Status: "actived"},
+		"99875":   {ID: "99875", ParentID: "99682", Status: "actived"},
+		"99874":   {ID: "99874", ParentID: "99682", Status: "actived"},
+		"100001":  {ID: "100001", ParentID: "99875", Status: "actived"},
+		"105799":  {ID: "105799", Status: "actived"},
+		"cycle-a": {ID: "cycle-a", ParentID: "cycle-b"},
+		"cycle-b": {ID: "cycle-b", ParentID: "cycle-a"},
+	}
+	if got, want := rdcloudProjectTreeIDs(active, "99682"), []string{"99682", "99874", "99875", "100001"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("tree ids = %v, want %v", got, want)
+	}
+	if got, want := rdcloudProjectTreeIDs(active, "105799"), []string{"105799"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("leaf ids = %v, want %v", got, want)
+	}
+	if got, want := rdcloudProjectTreeIDs(active, "cycle-a"), []string{"cycle-a", "cycle-b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cycle ids = %v, want %v", got, want)
+	}
+}
+
+func TestListRdcloudRepositories_AggregatesProjectSetRepositories(t *testing.T) {
+	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
+		t.Skip("database not available")
+	}
+	box := rdcloudTestBox(t)
+	withRdcloudSecretBox(t, box)
+	userID := seedRdcloudIdentity(t, box, "browse-tree@example.com", "98765",
+		"access", "refresh", time.Now().Add(time.Hour).UTC(), time.Now().UTC())
+	ws := dbfx.Workspace(t, "Browse Tree WS", "rdcloud-tree-"+uuid.NewString()[:8])
+	connID := seedRdcloudConnection(t, box, ws)
+
+	reposByProject := map[string]string{
+		"99682":  `{"code":"200","data":{"dataList":[{"id":1,"repoFullName":"set/root","gerritClusterUrl":"https://code.srdcloud.cn/"}],"dataCount":1,"pageNum":1,"pageCount":1}}`,
+		"99875":  `{"code":"200","data":{"dataList":[{"id":2,"repoFullName":"zhujian/a","gerritClusterUrl":"https://code.srdcloud.cn/"},{"id":3,"repoFullName":"zhujian/b","gerritClusterUrl":"https://code.srdcloud.cn/"}],"dataCount":2,"pageNum":1,"pageCount":1}}`,
+		"99874":  `{"code":"200","data":{"dataList":[{"id":2,"repoFullName":"zhujian/a","gerritClusterUrl":"https://code.srdcloud.cn/"}],"dataCount":1,"pageNum":1,"pageCount":1}}`,
+		"100001": `{"code":"200","data":{"dataList":[{"id":4,"repoFullName":"nested/c","gerritClusterUrl":"https://code.srdcloud.cn/"}],"dataCount":1,"pageNum":1,"pageCount":1}}`,
+		"99687":  `{"code":"400","message":"仓库列表查询失败: 项目不存在"}`,
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/list-by-users"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"userId":"98765","userAccount":"zhangsan"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-with-subs"):
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":5,"pageNo":1,"data":[
+				{"projectId":"99682","projectDisplayName":"智慧城市事业部项目集","projectStatus":"actived"},
+				{"projectId":"99875","projectDisplayName":"住建-泛行业应用","projectStatus":"actived","parentProjectId":"99682"},
+				{"projectId":"99874","projectDisplayName":"住建-城市空间服务","projectStatus":"actived","parentProjectId":"99682"},
+				{"projectId":"99687","projectDisplayName":"乡村-农产品品牌运管服","projectStatus":"actived","parentProjectId":"99682"},
+				{"projectId":"100001","projectDisplayName":"孙项目","projectStatus":"actived","parentProjectId":"99875"}
+			]}`)
+		case strings.HasSuffix(r.URL.Path, "/searchAuthRepoListByUserId"):
+			body, ok := reposByProject[r.URL.Query().Get("projectId")]
+			if !ok {
+				t.Errorf("unexpected projectId %q", r.URL.Query().Get("projectId"))
+			}
+			_, _ = io.WriteString(w, body)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	withRdcloudBrowsingAPI(t, srv.URL)
+
+	request := func(query string) rdcloudRepositoryListResponse {
+		rec := httptest.NewRecorder()
+		testHandler.ListRdcloudRepositories(rec,
+			rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/repositories?"+query))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+		}
+		var resp rdcloudRepositoryListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return resp
+	}
+
+	first := request("project_id=99682&page=1&page_size=2")
+	if first.Total != 4 || first.PageCount != 2 || len(first.Repositories) != 2 {
+		t.Fatalf("first page = %+v", first)
+	}
+	if first.Repositories[0].FullName != "nested/c" || first.Repositories[1].FullName != "set/root" {
+		t.Fatalf("first page repos = %+v", first.Repositories)
+	}
+	second := request("project_id=99682&page=2&page_size=2")
+	if second.Total != 4 || len(second.Repositories) != 2 ||
+		second.Repositories[0].FullName != "zhujian/a" || second.Repositories[1].FullName != "zhujian/b" {
+		t.Fatalf("second page = %+v", second)
+	}
+	// 1 catalog call + 5 per-project calls; the second page reuses the cache.
+	if got := calls.Load(); got != 6 {
+		t.Fatalf("upstream calls = %d, want 6", got)
+	}
+}
+
+func TestListRdcloudRepositories_AggregationSurfacesTransientError(t *testing.T) {
+	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
+		t.Skip("database not available")
+	}
+	box := rdcloudTestBox(t)
+	withRdcloudSecretBox(t, box)
+	userID := seedRdcloudIdentity(t, box, "browse-tree-err@example.com", "98765",
+		"access", "refresh", time.Now().Add(time.Hour).UTC(), time.Now().UTC())
+	ws := dbfx.Workspace(t, "Browse Tree Err WS", "rdcloud-treeerr-"+uuid.NewString()[:8])
+	connID := seedRdcloudConnection(t, box, ws)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/list-by-users"):
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"userId":"98765","userAccount":"zhangsan"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/list-projects-with-subs"):
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":2,"pageNo":1,"data":[
+				{"projectId":"99682","projectDisplayName":"智慧城市事业部项目集","projectStatus":"actived"},
+				{"projectId":"99875","projectDisplayName":"住建-泛行业应用","projectStatus":"actived","parentProjectId":"99682"}
+			]}`)
+		case strings.HasSuffix(r.URL.Path, "/searchAuthRepoListByUserId"):
+			w.WriteHeader(http.StatusExpectationFailed)
+			_, _ = io.WriteString(w, `{"Status":417,"Detail":"{\"msg\":\"请求太频繁\",\"type\":\"apiLimit\"}"}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	withRdcloudBrowsingAPI(t, srv.URL)
+
+	rec := httptest.NewRecorder()
+	testHandler.ListRdcloudRepositories(rec,
+		rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/repositories?project_id=99682"))
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "请求太频繁 (apiLimit)") {
+		t.Fatalf("status = %d body = %s, want 502 with upstream message", rec.Code, rec.Body.String())
 	}
 }
 

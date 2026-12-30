@@ -3,11 +3,13 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -148,6 +150,13 @@ func (h *Handler) rdcloudActingCredential(w http.ResponseWriter, r *http.Request
 const rdcloudActiveProjectsPageSize = 50
 const rdcloudActiveProjectsMaxPages = 100
 const rdcloudMaxTransientAttempts = 3
+const rdcloudActiveCatalogCacheKey = "active_catalog"
+const (
+	rdcloudRepositoryAggregatePageSize    = 100
+	rdcloudRepositoryAggregateMaxPages    = 20
+	rdcloudRepositoryAggregateWorkers     = 3
+	rdcloudRepositoryAggregateMaxProjects = 50
+)
 
 func isTransientRdcloudAPIError(err error) bool {
 	var apiErr *srdcloud.APIError
@@ -207,6 +216,51 @@ func activeRdcloudProjects(ctx context.Context, client *srdcloud.Client) (map[st
 	return active, nil
 }
 
+// cachedActiveRdcloudProjects caches the capability-open active-project
+// catalog across users. It is account-scoped (not user-scoped) and supplies
+// both project status and the parent/child links used to aggregate a project
+// set's repositories. Errors are never cached.
+func cachedActiveRdcloudProjects(ctx context.Context, client *srdcloud.Client) (map[string]srdcloud.Project, error) {
+	if cached, ok := rdcloudBrowseCache.get(rdcloudActiveCatalogCacheKey); ok {
+		if active, ok := cached.(map[string]srdcloud.Project); ok {
+			return active, nil
+		}
+	}
+	active, err := activeRdcloudProjects(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	rdcloudBrowseCache.set(rdcloudActiveCatalogCacheKey, active, rdcloudActiveCatalogTTL)
+	return active, nil
+}
+
+// rdcloudProjectTreeIDs returns root followed by all active descendant
+// project IDs in the catalog, in a stable breadth-first order. Cycles in the
+// upstream parent links are ignored.
+func rdcloudProjectTreeIDs(active map[string]srdcloud.Project, root string) []string {
+	children := make(map[string][]string, len(active))
+	for id, p := range active {
+		if p.ParentID != "" {
+			children[p.ParentID] = append(children[p.ParentID], id)
+		}
+	}
+	for parent := range children {
+		sort.Strings(children[parent])
+	}
+	ids := []string{root}
+	seen := map[string]bool{root: true}
+	for i := 0; i < len(ids); i++ {
+		for _, child := range children[ids[i]] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			ids = append(ids, child)
+		}
+	}
+	return ids
+}
+
 // ListRdcloudProjects (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/projects)
 // lists the 研发云 active projects the signed-in user is a member of. The
 // capability-open account signs the request and supplies status/parent metadata,
@@ -239,7 +293,7 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 		writeRdcloudAPIError(w, "list 研发云 projects", err)
 		return
 	}
-	active, activeErr := activeRdcloudProjects(r.Context(), client)
+	active, activeErr := cachedActiveRdcloudProjects(r.Context(), client)
 	if activeErr != nil {
 		// The active-project catalog is the only source of project status.
 		// Falling back to raw membership would expose closed or unauthorized
@@ -298,10 +352,96 @@ func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]
 	return out
 }
 
+// rdcloudCollectProjectRepositories walks all pages of one project's
+// authorized repositories.
+func rdcloudCollectProjectRepositories(ctx context.Context, client *srdcloud.Client, projectID, userID, search string) ([]srdcloud.Repository, error) {
+	var all []srdcloud.Repository
+	for page := 1; page <= rdcloudRepositoryAggregateMaxPages; page++ {
+		result, err := withRdcloudRetry(ctx, func() (srdcloud.RepositoryPage, error) {
+			return client.ListUserRepositories(ctx, projectID, userID, page, rdcloudRepositoryAggregatePageSize, search)
+		})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, result.Items...)
+		if len(result.Items) == 0 ||
+			(result.PageCount > 0 && page >= result.PageCount) ||
+			(result.PageCount == 0 && len(result.Items) < rdcloudRepositoryAggregatePageSize) {
+			break
+		}
+	}
+	return all, nil
+}
+
+// rdcloudCollectProjectTreeRepositories queries the selected project and all
+// of its active descendants with bounded concurrency, deduplicates the result
+// and sorts it by full name. Transient upstream errors fail the whole request
+// so the user sees the upstream reason instead of a silently incomplete list;
+// a business error scoped to one child project is logged and skipped.
+func rdcloudCollectProjectTreeRepositories(ctx context.Context, client *srdcloud.Client, projectIDs []string, userID, search string) ([]srdcloud.Repository, error) {
+	results := make([][]srdcloud.Repository, len(projectIDs))
+	errs := make([]error, len(projectIDs))
+	sem := make(chan struct{}, rdcloudRepositoryAggregateWorkers)
+	var wg sync.WaitGroup
+	for i, pid := range projectIDs {
+		wg.Add(1)
+		go func(i int, pid string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
+			repos, err := rdcloudCollectProjectRepositories(ctx, client, pid, userID, search)
+			results[i] = repos
+			errs[i] = err
+		}(i, pid)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil && isTransientRdcloudAPIError(err) {
+			return nil, fmt.Errorf("project %s: %w", projectIDs[i], err)
+		}
+	}
+	var merged []srdcloud.Repository
+	for i, repos := range results {
+		if errs[i] != nil {
+			slog.Warn("rdcloud: skip project repositories", "project", projectIDs[i], "err", errs[i])
+			continue
+		}
+		merged = append(merged, repos...)
+	}
+	seen := make(map[string]bool, len(merged))
+	out := make([]srdcloud.Repository, 0, len(merged))
+	for _, repo := range merged {
+		key := strings.TrimSpace(repo.FullName)
+		if key == "" {
+			key = strconv.FormatInt(repo.ID, 10)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, repo)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.FullName != b.FullName {
+			return a.FullName < b.FullName
+		}
+		return a.ID < b.ID
+	})
+	return out, nil
+}
+
 // ListRdcloudRepositories (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/repositories?project_id=)
 // lists the repositories of one 研发云 project that the signed-in user is
 // authorized to access, with the clone URL the repository picker adds to the
-// workspace.
+// workspace. Selecting a parent project aggregates the repositories of the
+// project itself and its active sub-projects, because the upstream
+// searchAuthRepoListByUserId endpoint is not recursive.
 func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.loadRdcloudConnection(w, r); !ok {
 		return
@@ -323,20 +463,85 @@ func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, cached)
 		return
 	}
-	result, err := withRdcloudRetry(r.Context(), func() (srdcloud.RepositoryPage, error) {
-		return h.srdcloudAPI().ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, search)
-	})
-	if err != nil {
-		writeRdcloudAPIError(w, "list 研发云 repositories", err)
+	client := h.srdcloudAPI()
+	active, activeErr := cachedActiveRdcloudProjects(r.Context(), client)
+	projectIDs := []string{projectID}
+	if activeErr == nil && len(active) > 0 {
+		projectIDs = rdcloudProjectTreeIDs(active, projectID)
+		if len(projectIDs) > rdcloudRepositoryAggregateMaxProjects {
+			slog.Warn("rdcloud: truncate project tree aggregation", "project", projectID, "count", len(projectIDs))
+			projectIDs = projectIDs[:rdcloudRepositoryAggregateMaxProjects]
+		}
+	}
+	if len(projectIDs) == 1 {
+		result, err := withRdcloudRetry(r.Context(), func() (srdcloud.RepositoryPage, error) {
+			return client.ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, search)
+		})
+		if err != nil {
+			writeRdcloudAPIError(w, "list 研发云 repositories", err)
+			return
+		}
+		out := rdcloudRepositoryListResponse{
+			Repositories: make([]rdcloudRepositoryResponse, 0, len(result.Items)),
+			Total:        result.Total,
+			Page:         result.Page,
+			PageCount:    result.PageCount,
+		}
+		for _, repo := range result.Items {
+			out.Repositories = append(out.Repositories, rdcloudRepositoryResponse{
+				ID:          repo.ID,
+				FullName:    repo.FullName,
+				Name:        repo.Name,
+				DisplayName: repo.DisplayName,
+				Description: repo.Description,
+				ProjectID:   repo.ProjectID,
+				ProjectName: repo.ProjectDisplayName,
+				CloneURL:    repo.CloneURL(),
+			})
+		}
+		rdcloudBrowseCache.set(cacheKey, out, rdcloudRepositoriesCacheTTL)
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	out := rdcloudRepositoryListResponse{
-		Repositories: make([]rdcloudRepositoryResponse, 0, len(result.Items)),
-		Total:        result.Total,
-		Page:         result.Page,
-		PageCount:    result.PageCount,
+
+	// Cache the full aggregated (and filtered) list so pagination and load-more
+	// reuse one upstream sweep instead of repeating it per page.
+	aggregateKey := "repos_tree:" + cred.RdcloudUserID + "\x00" + projectID + "\x00" + search
+	var all []srdcloud.Repository
+	if cached, ok := rdcloudBrowseCache.get(aggregateKey); ok {
+		if repos, ok := cached.([]srdcloud.Repository); ok {
+			all = repos
+		}
 	}
-	for _, repo := range result.Items {
+	if all == nil {
+		var err error
+		all, err = rdcloudCollectProjectTreeRepositories(r.Context(), client, projectIDs, cred.RdcloudUserID, search)
+		if err != nil {
+			writeRdcloudAPIError(w, "list 研发云 repositories", err)
+			return
+		}
+		rdcloudBrowseCache.set(aggregateKey, all, rdcloudRepositoriesCacheTTL)
+	}
+	total := len(all)
+	pageCount := (total + size - 1) / size
+	if pageCount < 1 {
+		pageCount = 1
+	}
+	start := (page - 1) * size
+	if start > total {
+		start = total
+	}
+	end := start + size
+	if end > total {
+		end = total
+	}
+	out := rdcloudRepositoryListResponse{
+		Repositories: make([]rdcloudRepositoryResponse, 0, end-start),
+		Total:        total,
+		Page:         page,
+		PageCount:    pageCount,
+	}
+	for _, repo := range all[start:end] {
 		out.Repositories = append(out.Repositories, rdcloudRepositoryResponse{
 			ID:          repo.ID,
 			FullName:    repo.FullName,
