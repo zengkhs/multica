@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	rdcloudProjectsCacheTTL     = 5 * time.Minute
+	rdcloudProjectsCacheTTL     = 1 * time.Minute
 	rdcloudRepositoriesCacheTTL = 2 * time.Minute
 	rdcloudBrowseCacheMax       = 512
 )

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/multica-ai/multica/server/internal/integrations/vcs"
@@ -194,43 +195,43 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	active, activeErr := activeRdcloudProjects(r.Context(), client)
 	if activeErr != nil {
-		// The capability-open account may lack project-center authorization for
-		// some orgs. Keep the user's own membership usable rather than failing
-		// the whole picker; only status/parent enrichment is lost.
-		slog.Warn("rdcloud: list active projects failed, falling back to user membership", "err", activeErr)
+		// The active-project catalog is the only source of project status.
+		// Falling back to raw membership would expose closed or unauthorized
+		// projects, so fail closed rather than widening visibility.
+		writeRdcloudAPIError(w, "list active 研发云 projects", activeErr)
+		return
 	}
-	out := buildRdcloudProjectResponse(projects, active, activeErr)
+	out := buildRdcloudProjectResponse(projects, active)
+	// Active status and membership do not imply code-repository permission.
+	// Keep only projects where the acting user can actually see a repository.
+	out.Projects = filterProjectsWithUserRepositories(r.Context(), client, cred.RdcloudUserID, out.Projects)
+	out.Total = len(out.Projects)
 	rdcloudBrowseCache.set(cacheKey, out, rdcloudProjectsCacheTTL)
 	writeJSON(w, http.StatusOK, out)
 }
 
 // buildRdcloudProjectResponse intersects the acting user's project membership
-// with the capability-open active-project catalog. When the catalog is
-// unavailable it falls back to the user's membership (filtering explicit
-// "closed" rows) so browsing still works with degraded metadata.
-func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]srdcloud.Project, activeErr error) rdcloudProjectListResponse {
+// with the capability-open active-project catalog so closed projects and
+// projects unknown to the capability-open account are never listed.
+func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]srdcloud.Project) rdcloudProjectListResponse {
 	out := rdcloudProjectListResponse{
 		Projects: make([]rdcloudProjectResponse, 0, len(projects)),
 		Page:     1,
 	}
 	for _, p := range projects {
-		if activeErr == nil {
-			meta, ok := active[p.ID]
-			if !ok {
-				continue
-			}
-			if meta.Status != "" && meta.Status != "actived" {
-				continue
-			}
-			if meta.DisplayName != "" {
-				p.DisplayName = meta.DisplayName
-			}
-			p.ParentID = meta.ParentID
-			p.ParentDisplayName = meta.ParentDisplayName
-			p.Status = meta.Status
-		} else if strings.EqualFold(p.Status, "closed") {
+		meta, ok := active[p.ID]
+		if !ok {
 			continue
 		}
+		if meta.Status != "" && meta.Status != "actived" {
+			continue
+		}
+		if meta.DisplayName != "" {
+			p.DisplayName = meta.DisplayName
+		}
+		p.ParentID = meta.ParentID
+		p.ParentDisplayName = meta.ParentDisplayName
+		p.Status = meta.Status
 		out.Projects = append(out.Projects, rdcloudProjectResponse{
 			ID:                p.ID,
 			Name:              p.Name,
@@ -253,6 +254,52 @@ func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]
 	})
 	out.Total = len(out.Projects)
 	return out
+}
+
+const rdcloudProjectPermissionConcurrency = 8
+
+// filterProjectsWithUserRepositories drops projects where the acting user has
+// no authorized repositories (searchAuthRepoListByUserId). This also hides
+// projects where the user still has membership but no code-repository access.
+func filterProjectsWithUserRepositories(ctx context.Context, client *srdcloud.Client, userID string, projects []rdcloudProjectResponse) []rdcloudProjectResponse {
+	if len(projects) == 0 {
+		return projects
+	}
+	type check struct {
+		id      string
+		allowed bool
+	}
+	results := make(chan check, len(projects))
+	sem := make(chan struct{}, rdcloudProjectPermissionConcurrency)
+	var wg sync.WaitGroup
+	for _, project := range projects {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			page, err := client.ListUserRepositories(ctx, id, userID, 1, 1, "")
+			if err != nil {
+				slog.Warn("rdcloud: check user repository permission failed", "project", id, "err", err)
+			}
+			results <- check{id: id, allowed: err == nil && len(page.Items) > 0}
+		}(project.ID)
+	}
+	wg.Wait()
+	close(results)
+	allowed := make(map[string]bool, len(projects))
+	for result := range results {
+		if result.allowed {
+			allowed[result.id] = true
+		}
+	}
+	filtered := make([]rdcloudProjectResponse, 0, len(allowed))
+	for _, project := range projects {
+		if allowed[project.ID] {
+			filtered = append(filtered, project)
+		}
+	}
+	return filtered
 }
 
 // ListRdcloudRepositories (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/repositories?project_id=)

@@ -47,7 +47,8 @@ const REPOSITORY_SEARCH_DEBOUNCE_MS = 250;
 type ProjectGroup = {
   key: string;
   title: string;
-  projects: RdcloudProject[];
+  parent?: RdcloudProject;
+  children: RdcloudProject[];
 };
 
 function projectLabel(project: RdcloudProject): string {
@@ -58,20 +59,26 @@ function groupProjects(projects: RdcloudProject[]): ProjectGroup[] {
   const groups = new Map<string, ProjectGroup>();
   for (const project of projects) {
     const key = project.parent_project_id || project.id;
-    const title = project.parent_project_display_name || projectLabel(project);
     let group = groups.get(key);
     if (!group) {
-      group = { key, title, projects: [] };
+      group = {
+        key,
+        title: project.parent_project_display_name || projectLabel(project),
+        children: [],
+      };
       groups.set(key, group);
     }
-    group.projects.push(project);
+    if (project.id === key) {
+      group.parent = project;
+      group.title = projectLabel(project);
+    } else {
+      group.children.push(project);
+    }
   }
   for (const group of groups.values()) {
-    group.projects.sort((a, b) => {
-      if (a.id === group.key) return -1;
-      if (b.id === group.key) return 1;
-      return projectLabel(a).localeCompare(projectLabel(b), "zh-Hans");
-    });
+    group.children.sort((a, b) =>
+      projectLabel(a).localeCompare(projectLabel(b), "zh-Hans"),
+    );
   }
   return [...groups.values()].sort((a, b) => a.title.localeCompare(b.title, "zh-Hans"));
 }
@@ -211,6 +218,12 @@ export function RdcloudRepoPicker({
   );
   const selectedProject = projects.find((project) => project.id === projectId);
 
+  const selectProject = (id: string) => {
+    setProjectId(id);
+    setProjectSearch("");
+    setProjectPickerOpen(false);
+  };
+
   const toggle = (repository: RdcloudRepository, checked: boolean) => {
     setSelected((current) => {
       const next = new Map(current);
@@ -332,34 +345,50 @@ export function RdcloudRepoPicker({
                         {t(($) => $.vcs.rdcloud_no_matching_projects)}
                       </p>
                     ) : (
-                      groupedProjects.map((group) => (
-                        <CommandGroup key={group.key} heading={group.title}>
-                          {group.projects.map((project) => {
-                            const isChild = project.id !== group.key;
-                            return (
+                      groupedProjects.map((group) => {
+                        const parent = group.parent;
+                        return (
+                          <CommandGroup
+                            key={group.key}
+                            value={group.key}
+                            heading={
+                              parent || group.children.length === 0
+                                ? undefined
+                                : group.title
+                            }
+                          >
+                            {parent ? (
+                              <CommandItem
+                                value={parent.id}
+                                onSelect={() => selectProject(parent.id)}
+                                className="min-w-0 gap-1.5 py-1 text-caption font-medium text-muted-foreground data-selected:text-menu-item-hover-foreground"
+                              >
+                                <CheckIcon
+                                  className={`size-3.5 shrink-0 ${parent.id === projectId ? "opacity-100" : "opacity-0"}`}
+                                />
+                                <span className="min-w-0 truncate">
+                                  {projectLabel(parent)}
+                                </span>
+                              </CommandItem>
+                            ) : null}
+                            {group.children.map((project) => (
                               <CommandItem
                                 key={project.id}
                                 value={project.id}
-                                onSelect={() => {
-                                  setProjectId(project.id);
-                                  setProjectSearch("");
-                                  setProjectPickerOpen(false);
-                                }}
+                                onSelect={() => selectProject(project.id)}
                                 className="min-w-0 gap-2"
                               >
                                 <CheckIcon
                                   className={`size-3.5 shrink-0 ${project.id === projectId ? "opacity-100" : "opacity-0"}`}
                                 />
-                                <span
-                                  className={`min-w-0 truncate ${isChild ? "pl-2 text-caption" : "font-medium"}`}
-                                >
-                                  {isChild ? `└ ${projectLabel(project)}` : projectLabel(project)}
+                                <span className="min-w-0 truncate pl-2 text-caption">
+                                  └ {projectLabel(project)}
                                 </span>
                               </CommandItem>
-                            );
-                          })}
-                        </CommandGroup>
-                      ))
+                            ))}
+                          </CommandGroup>
+                        );
+                      })
                     )}
                   </CommandList>
                 </Command>

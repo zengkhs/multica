@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithI18n } from "../../test/i18n";
 
@@ -206,6 +206,48 @@ describe("RdcloudRepoPicker", () => {
     expect(
       screen.getByRole("option", { name: "└ 株洲智慧环卫" }),
     ).toBeInTheDocument();
+  });
+
+  it("renders a parent with children once as a selectable heading and keeps standalone projects flat", async () => {
+    mockListProjects.mockResolvedValue({
+      projects: [
+        { id: "44024", name: "zjncsybxmj", display_name: "智慧城市事业部项目集", status: "actived" },
+        {
+          id: "105799",
+          name: "zzzhhw",
+          display_name: "株洲智慧环卫",
+          parent_project_id: "44024",
+          parent_project_display_name: "智慧城市事业部项目集",
+          status: "actived",
+        },
+        { id: "200001", name: "zj", display_name: "住建-泛行业应用", status: "actived" },
+      ],
+      total: 3,
+      page: 1,
+    });
+    const user = userEvent.setup();
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await screen.findByText("zzzhhw/oms-hw");
+
+    await user.click(document.getElementById("rdcloud-project")!);
+    const list = within(document.querySelector("[cmdk-list]")!);
+    expect(list.getAllByText("智慧城市事业部项目集")).toHaveLength(1);
+    expect(list.getAllByText("住建-泛行业应用")).toHaveLength(1);
+    expect(list.getByRole("option", { name: "智慧城市事业部项目集" })).toBeInTheDocument();
+    expect(list.queryAllByText("└ 智慧城市事业部项目集")).toHaveLength(0);
+    expect(document.querySelectorAll("[cmdk-group-heading]")).toHaveLength(0);
+
+    await user.click(screen.getByRole("option", { name: "智慧城市事业部项目集" }));
+    await waitFor(() =>
+      expect(mockListRepositories).toHaveBeenLastCalledWith("ws-1", "conn-1", {
+        project_id: "44024",
+        search: "",
+        page: 1,
+        page_size: 100,
+      }),
+    );
   });
 
   it("debounces repository search and loads additional pages", async () => {
