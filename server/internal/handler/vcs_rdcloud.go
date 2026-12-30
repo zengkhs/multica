@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -154,7 +153,7 @@ const rdcloudActiveCatalogCacheKey = "active_catalog"
 const (
 	rdcloudRepositoryAggregatePageSize    = 100
 	rdcloudRepositoryAggregateMaxPages    = 20
-	rdcloudRepositoryAggregateWorkers     = 3
+	rdcloudRepositoryAggregateInterval    = 350 * time.Millisecond
 	rdcloudRepositoryAggregateMaxProjects = 50
 )
 
@@ -181,7 +180,7 @@ func withRdcloudRetry[T any](ctx context.Context, fn func() (T, error)) (T, erro
 			select {
 			case <-ctx.Done():
 				return zero, ctx.Err()
-			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			case <-time.After(time.Duration(attempt) * 700 * time.Millisecond):
 			}
 		}
 		var result T
@@ -353,10 +352,18 @@ func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]
 }
 
 // rdcloudCollectProjectRepositories walks all pages of one project's
-// authorized repositories.
+// authorized repositories. Calls are paced because the upstream gateway
+// rate-limits concurrent or burst requests with 417 apiLimit.
 func rdcloudCollectProjectRepositories(ctx context.Context, client *srdcloud.Client, projectID, userID, search string) ([]srdcloud.Repository, error) {
 	var all []srdcloud.Repository
 	for page := 1; page <= rdcloudRepositoryAggregateMaxPages; page++ {
+		if page > 1 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(rdcloudRepositoryAggregateInterval):
+			}
+		}
 		result, err := withRdcloudRetry(ctx, func() (srdcloud.RepositoryPage, error) {
 			return client.ListUserRepositories(ctx, projectID, userID, page, rdcloudRepositoryAggregatePageSize, search)
 		})
@@ -374,41 +381,26 @@ func rdcloudCollectProjectRepositories(ctx context.Context, client *srdcloud.Cli
 }
 
 // rdcloudCollectProjectTreeRepositories queries the selected project and all
-// of its active descendants with bounded concurrency, deduplicates the result
+// of its active descendants sequentially with pacing, deduplicates the result
 // and sorts it by full name. Transient upstream errors fail the whole request
 // so the user sees the upstream reason instead of a silently incomplete list;
 // a business error scoped to one child project is logged and skipped.
 func rdcloudCollectProjectTreeRepositories(ctx context.Context, client *srdcloud.Client, projectIDs []string, userID, search string) ([]srdcloud.Repository, error) {
-	results := make([][]srdcloud.Repository, len(projectIDs))
-	errs := make([]error, len(projectIDs))
-	sem := make(chan struct{}, rdcloudRepositoryAggregateWorkers)
-	var wg sync.WaitGroup
-	for i, pid := range projectIDs {
-		wg.Add(1)
-		go func(i int, pid string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				errs[i] = ctx.Err()
-				return
-			}
-			repos, err := rdcloudCollectProjectRepositories(ctx, client, pid, userID, search)
-			results[i] = repos
-			errs[i] = err
-		}(i, pid)
-	}
-	wg.Wait()
-	for i, err := range errs {
-		if err != nil && isTransientRdcloudAPIError(err) {
-			return nil, fmt.Errorf("project %s: %w", projectIDs[i], err)
-		}
-	}
 	var merged []srdcloud.Repository
-	for i, repos := range results {
-		if errs[i] != nil {
-			slog.Warn("rdcloud: skip project repositories", "project", projectIDs[i], "err", errs[i])
+	for _, pid := range projectIDs {
+		// Pace even the first call so it does not collide with the identity
+		// and active-catalog calls that precede this sweep.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(rdcloudRepositoryAggregateInterval):
+		}
+		repos, err := rdcloudCollectProjectRepositories(ctx, client, pid, userID, search)
+		if err != nil {
+			if isTransientRdcloudAPIError(err) {
+				return nil, fmt.Errorf("project %s: %w", pid, err)
+			}
+			slog.Warn("rdcloud: skip project repositories", "project", pid, "err", err)
 			continue
 		}
 		merged = append(merged, repos...)

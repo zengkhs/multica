@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -454,9 +453,9 @@ func TestListRdcloudRepositories_AggregatesProjectSetRepositories(t *testing.T) 
 		"100001": `{"code":"200","data":{"dataList":[{"id":4,"repoFullName":"nested/c","gerritClusterUrl":"https://code.srdcloud.cn/"}],"dataCount":1,"pageNum":1,"pageCount":1}}`,
 		"99687":  `{"code":"400","message":"仓库列表查询失败: 项目不存在"}`,
 	}
-	var calls atomic.Int32
+	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		calls++
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/list-by-users"):
@@ -509,8 +508,8 @@ func TestListRdcloudRepositories_AggregatesProjectSetRepositories(t *testing.T) 
 		t.Fatalf("second page = %+v", second)
 	}
 	// 1 catalog call + 5 per-project calls; the second page reuses the cache.
-	if got := calls.Load(); got != 6 {
-		t.Fatalf("upstream calls = %d, want 6", got)
+	if calls != 6 {
+		t.Fatalf("upstream calls = %d, want 6", calls)
 	}
 }
 
