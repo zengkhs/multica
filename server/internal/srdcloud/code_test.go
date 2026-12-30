@@ -306,6 +306,47 @@ func TestAPIErrorOnBusinessCode(t *testing.T) {
 	}
 }
 
+func TestCallAPIHandlesTimestampSkewAndSurfacesGatewayMessage(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"Status":403,"Detail":"{\"optResult\":4100,\"msg\":\"非法时间戳错误\",\"type\":\"\"}"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":"0","message":"","data":[]}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, Account: "acct", Secret: "sec"})
+	if _, err := c.ListProjects(context.Background(), 1, 10); err != nil {
+		t.Fatalf("ListProjects should recover from timestamp skew: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+	if c.clockOffset.Load() != -10 {
+		t.Errorf("clockOffset = %d, want -10", c.clockOffset.Load())
+	}
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusExpectationFailed)
+		_, _ = io.WriteString(w, `{"Status":417,"Detail":"{\"msg\":\"请求太频繁\",\"type\":\"apiLimit\"}"}`)
+	}))
+	defer srv2.Close()
+	c2 := NewClient(Config{BaseURL: srv2.URL, Account: "acct", Secret: "sec"})
+	_, err := c2.ListProjects(context.Background(), 1, 10)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want *APIError", err)
+	}
+	if apiErr.Status != http.StatusExpectationFailed || apiErr.Message != "请求太频繁 (apiLimit)" {
+		t.Errorf("apiErr = %+v", apiErr)
+	}
+}
+
 func TestCodeAPIsDisabledWithoutCredentials(t *testing.T) {
 	c := NewClient(Config{BaseURL: "https://example.invalid"})
 	if _, err := c.ListProjects(context.Background(), 1, 10); !errors.Is(err, ErrDisabled) {

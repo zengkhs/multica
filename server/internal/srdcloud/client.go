@@ -32,6 +32,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,10 +70,11 @@ type Config struct {
 // Client signs and sends outbound requests to the srdcloud platform. The
 // zero value is not usable; construct via NewClient or FromEnv.
 type Client struct {
-	baseURL    string
-	account    string
-	secret     string
-	httpClient *http.Client
+	baseURL     string
+	account     string
+	secret      string
+	httpClient  *http.Client
+	clockOffset atomic.Int64
 }
 
 // NewClient normalizes cfg and returns a ready client. Missing credentials
@@ -171,7 +173,7 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 	if len(req.Body) > 0 {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
-	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	timestamp := strconv.FormatInt(time.Now().Unix()+c.clockOffset.Load(), 10)
 	httpReq.Header.Set("account", c.account)
 	httpReq.Header.Set("time-stamp", timestamp)
 	httpReq.Header.Set("authorization", SignAuthorization(c.account, timestamp, c.secret))

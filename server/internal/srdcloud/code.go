@@ -3,6 +3,7 @@ package srdcloud
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -61,10 +62,29 @@ func apiCodeOK(raw json.RawMessage) bool {
 	return false
 }
 
-// callAPI performs one signed request and decodes the envelope's data into
-// out when out is non-nil. It returns the whole envelope so paginated
-// endpoints can read totals carried beside data.
+// callAPI performs a signed request, retrying with adjusted signing timestamps
+// when the upstream rejects the clock with "非法时间戳错误". It decodes the
+// envelope's data into out when out is non-nil.
 func (c *Client) callAPI(ctx context.Context, method, path string, query url.Values, body any, out any) (apiEnvelope, error) {
+	offsets := []int64{0, -10, 10}
+	var env apiEnvelope
+	var err error
+	for i, offset := range offsets {
+		if i > 0 {
+			c.clockOffset.Store(offset)
+		}
+		env, err = c.callAPIOnce(ctx, method, path, query, body, out)
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden &&
+			strings.Contains(apiErr.Message, "时间戳") && i < len(offsets)-1 {
+			continue
+		}
+		return env, err
+	}
+	return env, err
+}
+
+func (c *Client) callAPIOnce(ctx context.Context, method, path string, query url.Values, body any, out any) (apiEnvelope, error) {
 	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
