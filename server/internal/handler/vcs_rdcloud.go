@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -149,7 +148,9 @@ const rdcloudMaxTransientAttempts = 3
 func isTransientRdcloudAPIError(err error) bool {
 	var apiErr *srdcloud.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.Status == http.StatusExpectationFailed ||
+		// The upstream gateway returns 403/417 when its API rate limit is hit.
+		return apiErr.Status == http.StatusForbidden ||
+			apiErr.Status == http.StatusExpectationFailed ||
 			apiErr.Status == http.StatusTooManyRequests ||
 			apiErr.Status >= http.StatusInternalServerError
 	}
@@ -220,12 +221,16 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := h.srdcloudAPI()
-	account, err := client.ResolveUserAccount(r.Context(), cred.RdcloudUserID)
+	account, err := withRdcloudRetry(r.Context(), func() (string, error) {
+		return client.ResolveUserAccount(r.Context(), cred.RdcloudUserID)
+	})
 	if err != nil {
 		writeRdcloudAPIError(w, "resolve 研发云 account", err)
 		return
 	}
-	projects, err := client.ListUserProjects(r.Context(), account)
+	projects, err := withRdcloudRetry(r.Context(), func() ([]srdcloud.Project, error) {
+		return client.ListUserProjects(r.Context(), account)
+	})
 	if err != nil {
 		writeRdcloudAPIError(w, "list 研发云 projects", err)
 		return
@@ -239,10 +244,6 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := buildRdcloudProjectResponse(projects, active)
-	// Active status and membership do not imply code-repository permission.
-	// Keep only projects where the acting user can actually see a repository.
-	out.Projects = filterProjectsWithUserRepositories(r.Context(), client, cred.RdcloudUserID, out.Projects)
-	out.Total = len(out.Projects)
 	rdcloudBrowseCache.set(cacheKey, out, rdcloudProjectsCacheTTL)
 	writeJSON(w, http.StatusOK, out)
 }
@@ -293,55 +294,6 @@ func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]
 	return out
 }
 
-const rdcloudProjectPermissionConcurrency = 3
-
-// filterProjectsWithUserRepositories drops projects where the acting user has
-// no authorized repositories (searchAuthRepoListByUserId). Only an explicit
-// successful empty result means no access; upstream errors must not hide
-// otherwise active projects.
-func filterProjectsWithUserRepositories(ctx context.Context, client *srdcloud.Client, userID string, projects []rdcloudProjectResponse) []rdcloudProjectResponse {
-	if len(projects) == 0 {
-		return projects
-	}
-	type check struct {
-		id      string
-		allowed bool
-	}
-	results := make(chan check, len(projects))
-	sem := make(chan struct{}, rdcloudProjectPermissionConcurrency)
-	var wg sync.WaitGroup
-	for _, project := range projects {
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			page, err := withRdcloudRetry(ctx, func() (srdcloud.RepositoryPage, error) {
-				return client.ListUserRepositories(ctx, id, userID, 1, 1, "")
-			})
-			if err != nil {
-				slog.Warn("rdcloud: check user repository permission failed, keeping project", "project", id, "err", err)
-			}
-			results <- check{id: id, allowed: err != nil || len(page.Items) > 0}
-		}(project.ID)
-	}
-	wg.Wait()
-	close(results)
-	allowed := make(map[string]bool, len(projects))
-	for result := range results {
-		if result.allowed {
-			allowed[result.id] = true
-		}
-	}
-	filtered := make([]rdcloudProjectResponse, 0, len(allowed))
-	for _, project := range projects {
-		if allowed[project.ID] {
-			filtered = append(filtered, project)
-		}
-	}
-	return filtered
-}
-
 // ListRdcloudRepositories (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/repositories?project_id=)
 // lists the repositories of one 研发云 project that the signed-in user is
 // authorized to access, with the clone URL the repository picker adds to the
@@ -367,7 +319,9 @@ func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, cached)
 		return
 	}
-	result, err := h.srdcloudAPI().ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, search)
+	result, err := withRdcloudRetry(r.Context(), func() (srdcloud.RepositoryPage, error) {
+		return h.srdcloudAPI().ListUserRepositories(r.Context(), projectID, cred.RdcloudUserID, page, size, search)
+	})
 	if err != nil {
 		writeRdcloudAPIError(w, "list 研发云 repositories", err)
 		return
