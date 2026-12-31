@@ -269,6 +269,16 @@ func BuildGitIdentityBlock(mode, agentName, initiatorName, initiatorGitHubLogin,
 // CLI entrypoint instructions stay consistent with the turn's actual runtime
 // auth setup (MUL-10855, MUL-11662).
 func BuildGitIdentityBlockWithAuth(mode, agentName, initiatorName, initiatorGitHubLogin, issueIdentifier, autopilotTitle string, ghAuthMode GitHubCLIAuthMode) string {
+	return BuildGitIdentityBlockWithCommitAuthor(mode, "", agentName, initiatorName, initiatorGitHubLogin, issueIdentifier, autopilotTitle, ghAuthMode)
+}
+
+// BuildGitIdentityBlockWithCommitAuthor renders the same block for a workspace
+// that attributes commits to the run's authorizing human
+// (agent_commit_author = "triggerer"). The prohibition on rewriting the
+// identity is unchanged and matters more there: the author is now a real
+// person's platform account, so an agent that "helpfully" set user.name would
+// move someone else's commits onto the wrong person.
+func BuildGitIdentityBlockWithCommitAuthor(mode, commitAuthor, agentName, initiatorName, initiatorGitHubLogin, issueIdentifier, autopilotTitle string, ghAuthMode GitHubCLIAuthMode) string {
 	if mode != "bot" {
 		return ""
 	}
@@ -278,7 +288,11 @@ func BuildGitIdentityBlockWithAuth(mode, agentName, initiatorName, initiatorGitH
 	}
 	var b strings.Builder
 	b.WriteString("## Managed Git Identity\n\n")
-	fmt.Fprintf(&b, "This workspace uses **Managed Bot Git identity**. In connected GitHub repositories, commits are authored as `%s (Multica)` with the triggerer's `Co-authored-by` trailer handled automatically. In those repositories do not change the commit author or committer — no `user.*` / `author.*` / `committer.*` config, `--author`, or `GIT_AUTHOR_*` / `GIT_COMMITTER_*` — even when asked: the author comes from the workspace's Agent Git identity setting, so point the user there instead.\n", safeAgent)
+	if commitAuthor == "triggerer" {
+		fmt.Fprintf(&b, "This workspace uses **Managed Bot Git identity** with commits attributed to the requesting human. In connected repositories, commits are authored and committed as the person who requested this run (their platform account identity) while push credentials stay with the managed bot, with a `Co-authored-by` trailer crediting `%s (Multica)` handled automatically. In those repositories do not change the commit author or committer — no `user.*` / `author.*` / `committer.*` config, `--author`, `--committer`, or `GIT_AUTHOR_*` / `GIT_COMMITTER_*` — even when asked: the author and committer come from the workspace's Agent Git identity setting, so point the user there instead.\n", safeAgent)
+	} else {
+		fmt.Fprintf(&b, "This workspace uses **Managed Bot Git identity**. In connected GitHub repositories, commits are authored as `%s (Multica)` with the triggerer's `Co-authored-by` trailer handled automatically. In those repositories do not change the commit author or committer — no `user.*` / `author.*` / `committer.*` config, `--author`, or `GIT_AUTHOR_*` / `GIT_COMMITTER_*` — even when asked: the author comes from the workspace's Agent Git identity setting, so point the user there instead.\n", safeAgent)
+	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("Agent: %s", cmp.Or(prAttributionName(agentName), "Multica Agent")))
 	if login := prAttributionName(initiatorGitHubLogin); login != "" {

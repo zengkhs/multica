@@ -28,7 +28,7 @@ import { useWorkspaceId } from "@multica/core/hooks";
 import { useCurrentMember } from "@multica/core/permissions";
 import { useCurrentWorkspace, useWorkspacePaths } from "@multica/core/paths";
 import { workspaceKeys } from "@multica/core/workspace/queries";
-import { deriveGitHubSettings, githubInstallationsOptions, type AgentGitIdentityMode } from "@multica/core/github";
+import { deriveGitHubSettings, githubInstallationsOptions, type AgentCommitAuthor, type AgentGitIdentityMode } from "@multica/core/github";
 import { cn } from "@multica/ui/lib/utils";
 import { api } from "@multica/core/api";
 import type { Workspace } from "@multica/core/types";
@@ -87,7 +87,7 @@ export function CodeTab() {
   const connected = installations.length > 0;
 
   const flags = deriveGitHubSettings(workspace);
-  const [savingKey, setSavingKey] = useState<GitHubSettingsKey | "agent_git_identity_mode" | null>(null);
+  const [savingKey, setSavingKey] = useState<GitHubSettingsKey | "agent_git_identity_mode" | "agent_commit_author" | null>(null);
   const githubConnection = useConnectGitHub(wsId);
   const {
     connecting,
@@ -138,6 +138,103 @@ export function CodeTab() {
     } finally {
       setSavingKey(null);
     }
+  }
+
+  async function persistAgentCommitAuthor(author: AgentCommitAuthor) {
+    if (!workspace || savingKey || flags.agentCommitAuthor === author) return;
+    setSavingKey("agent_commit_author");
+    try {
+      const merged = {
+        ...((workspace.settings as Record<string, unknown>) ?? {}),
+        agent_commit_author: author,
+      };
+      const updated = await api.updateWorkspace(workspace.id, { settings: merged });
+      qc.setQueryData(workspaceKeys.list(), (old: Workspace[] | undefined) =>
+        old?.map((ws) => (ws.id === updated.id ? updated : ws)),
+      );
+      toast.success(t(($) => $.code.agent_git_identity.commit_author_toast_updated));
+    } catch (e) {
+      toast.error(
+        e instanceof Error ? e.message : t(($) => $.code.agent_git_identity.commit_author_toast_failed),
+      );
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  function renderCommitAuthor() {
+    return (
+      <div className="mx-4 mb-4 ml-11 border-t border-surface-border/60 pt-3">
+        <span className="block text-caption font-medium text-foreground">
+          {t(($) => $.code.agent_git_identity.commit_author_title)}
+        </span>
+        <span className="mt-0.5 block text-caption leading-5 text-muted-foreground">
+          {t(($) => $.code.agent_git_identity.commit_author_description)}
+        </span>
+        <div
+          role="radiogroup"
+          aria-label={t(($) => $.code.agent_git_identity.commit_author_title)}
+          className="mt-2 divide-y divide-surface-border/60"
+        >
+          {(
+            [
+              {
+                author: "triggerer" as const,
+                label: t(($) => $.code.agent_git_identity.commit_author_triggerer_label),
+                description: t(
+                  ($) => $.code.agent_git_identity.commit_author_triggerer_description,
+                ),
+              },
+              {
+                author: "agent" as const,
+                label: t(($) => $.code.agent_git_identity.commit_author_agent_label),
+                description: t(($) => $.code.agent_git_identity.commit_author_agent_description),
+              },
+            ] as const
+          ).map((option) => {
+            const selected = flags.agentCommitAuthor === option.author;
+            const disabled = !isManager || savingKey === "agent_commit_author";
+            return (
+              <button
+                key={option.author}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                disabled={disabled}
+                onClick={() => persistAgentCommitAuthor(option.author)}
+                className={cn(
+                  "flex w-full items-start gap-3 px-0 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                  selected ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+                  disabled && "cursor-not-allowed opacity-70",
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
+                    selected
+                      ? "border-primary bg-primary"
+                      : "border-input bg-surface",
+                  )}
+                >
+                  {selected ? (
+                    <span className="size-1.5 rounded-full bg-primary-foreground" />
+                  ) : null}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-caption font-medium">
+                    {option.label}
+                  </span>
+                  <span className="mt-0.5 block text-caption leading-5 text-muted-foreground">
+                    {option.description}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
   }
 
   async function handleDisconnect() {
@@ -398,6 +495,8 @@ export function CodeTab() {
         </SettingsCard>
       </SettingsSection>
 
+      <RepositoriesSection connection={githubConnection} />
+
       <SettingsSection
         title={t(($) => $.code.agent_git_identity.section_title)}
         description={t(($) => $.code.agent_git_identity.section_description)}
@@ -418,6 +517,62 @@ export function CodeTab() {
                   badgeTone: "success" as const,
                   description: t(($) => $.code.agent_git_identity.bot_description),
                 },
+              ] as const
+            ).map((option) => {
+              const selected = flags.agentGitIdentityMode === option.mode;
+              const disabled = !isManager || savingKey === "agent_git_identity_mode";
+              return (
+                <div key={option.mode} className={selected ? "bg-surface-selected/40" : ""}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={disabled}
+                    onClick={() => persistAgentGitIdentityMode(option.mode)}
+                    className={cn(
+                      "flex w-full items-start gap-3 px-4 py-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                      !selected && "hover:bg-surface-hover/50",
+                      disabled && "cursor-not-allowed opacity-70",
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
+                        selected
+                          ? "border-primary bg-primary"
+                          : "border-input bg-surface",
+                      )}
+                    >
+                      {selected ? (
+                        <span className="size-1.5 rounded-full bg-primary-foreground" />
+                      ) : null}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-2 text-body font-medium text-foreground">
+                        <span>{option.label}</span>
+                        <span
+                          className={cn(
+                            "inline-flex h-5 items-center rounded-full px-2 text-micro font-medium",
+                            option.badgeTone === "success"
+                              ? "bg-success/10 text-success"
+                              : "bg-muted text-muted-foreground",
+                          )}
+                        >
+                          {option.badge}
+                        </span>
+                      </span>
+                      <span className="mt-0.5 block text-caption leading-5 text-muted-foreground">
+                        {option.description}
+                      </span>
+                    </span>
+                  </button>
+                  {selected ? renderCommitAuthor() : null}
+                </div>
+              );
+            })}
+            {(
+              [
                 {
                   mode: "host" as const,
                   label: t(($) => $.code.agent_git_identity.host_label),
@@ -459,14 +614,7 @@ export function CodeTab() {
                   <span className="min-w-0 flex-1">
                     <span className="flex flex-wrap items-center gap-2 text-body font-medium text-foreground">
                       <span>{option.label}</span>
-                      <span
-                        className={cn(
-                          "inline-flex h-5 items-center rounded-full px-2 text-micro font-medium",
-                          option.badgeTone === "success"
-                            ? "bg-success/10 text-success"
-                            : "bg-muted text-muted-foreground",
-                        )}
-                      >
+                      <span className="inline-flex h-5 items-center rounded-full bg-muted px-2 text-micro font-medium text-muted-foreground">
                         {option.badge}
                       </span>
                     </span>
@@ -501,6 +649,7 @@ export function CodeTab() {
       </SettingsSection>
 
       <RepositoriesSection key={wsId} connection={githubConnection} vcsAvailable={vcsAvailable} />
+
 
       <SettingsSection
         title={t(($) => $.code.pr_linking_title)}

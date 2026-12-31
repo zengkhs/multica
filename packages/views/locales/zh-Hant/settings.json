@@ -2222,7 +2222,15 @@
       "upgrade_description": "在本機與雲端統一由 multica[bot] 執行推送與 PR，避免共享節點跨人觸發時署名與憑證錯位，隨時可切回。",
       "upgrade_action": "一鍵切換",
       "toast_updated": "已更新智能體 Git 身分模式",
-      "toast_failed": "更新智能體 Git 身分模式失敗"
+      "toast_failed": "更新智能體 Git 身分模式失敗",
+      "commit_author_title": "提交作者歸屬",
+      "commit_author_description": "託管 Bot 模式下，提交作者與提交者欄位歸誰。推送憑證與隔離策略始終不變。",
+      "commit_author_agent_label": "智慧體",
+      "commit_author_agent_description": "提交作者與提交者為智慧體，發起人透過 Co-authored-by 歸屬。",
+      "commit_author_triggerer_label": "發起人（預設）",
+      "commit_author_triggerer_description": "提交作者與提交者為觸發本次執行的人，使用其已綁定的 GitHub 或研發雲平台帳號信箱，不使用個人資料中可自行修改的欄位；推送仍使用託管 Bot 憑證。沒有發起人的執行（無人值守的自動駕駛）或發起人未綁定平台帳號時，仍由智慧體署名。如需改由智慧體署名，可切換到智慧體。",
+      "commit_author_toast_updated": "已更新提交作者歸屬",
+      "commit_author_toast_failed": "更新提交作者歸屬失敗"
     },
     "apps_pointer_text": "需要連接 Gmail、Linear、Notion 等外部應用？請前往應用連接頁面管理。",
     "apps_pointer_action": "前往應用連接"

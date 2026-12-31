@@ -11522,10 +11522,18 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		AgentGitIdentityMode: task.AgentGitIdentityMode,
 		GitHubBotName:        task.GitHubBotName,
 		GitHubBotEmail:       task.GitHubBotEmail,
-		RuntimeID:            task.RuntimeID,
-		ConnectedApps:        task.ConnectedApps,
-		AppsGatewayToken:     task.AppsGatewayToken,
-		TaskCtx:              ctx,
+		// Server-resolved commit author for this run's authorizing human. The
+		// daemon never derives it from the host, the environment or a local
+		// git config; an empty pair keeps the Managed Bot author.
+		AgentCommitAuthor:       task.AgentCommitAuthor,
+		CommitAuthorName:        task.CommitAuthorName,
+		CommitAuthorEmail:       task.CommitAuthorEmail,
+		CommitAuthorGitHubName:  task.CommitAuthorGitHubName,
+		CommitAuthorGitHubEmail: task.CommitAuthorGitHubEmail,
+		RuntimeID:               task.RuntimeID,
+		ConnectedApps:           task.ConnectedApps,
+		AppsGatewayToken:        task.AppsGatewayToken,
+		TaskCtx:                 ctx,
 	})
 	defer d.clearActiveRepoCheckoutTask(agentToken)
 	defer d.environments.trackTask(env.RootDir, localenv.Task{

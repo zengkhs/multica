@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -172,7 +173,10 @@ func (h *Handler) IssueDaemonVCSRepoToken(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, daemonVCSRepoTokenResponse{Managed: false})
 		return
 	}
-	cloneURL := strings.TrimRight(strings.TrimSpace(conn.InstanceUrl), "/") + "/" + repoRef.Path + ".git"
+	// The repository's own host is authoritative for the credential scope:
+	// 研发云 connections may be saved with the portal URL
+	// (https://www.srdcloud.cn) while repositories live on code.srdcloud.cn.
+	cloneURL := "https://" + repoRef.Host + "/" + repoRef.Path + ".git"
 	writeJSON(w, http.StatusOK, daemonVCSRepoTokenResponse{
 		Managed:  true,
 		Provider: conn.Provider,
@@ -186,12 +190,30 @@ func (h *Handler) IssueDaemonVCSRepoToken(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// canonicalVCSHost normalizes known 研发云 portal hosts to the Git host.
+// 研发云 SSO connections are often saved with the portal URL
+// (https://www.srdcloud.cn, srdcloud.DefaultBaseURL), while repository clones
+// are served from https://code.srdcloud.cn. Matching without this
+// normalization leaves the daemon with no credential for the repo host and
+// causes Managed Bot checkouts to skip identity/credential injection.
+func canonicalVCSHost(hostPort string) string {
+	host := strings.ToLower(strings.TrimSpace(hostPort))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = strings.ToLower(h)
+	}
+	if host == "www.srdcloud.cn" || host == "srdcloud.cn" {
+		return "code.srdcloud.cn"
+	}
+	return host
+}
+
 // matchVCSConnectionForHost finds the connection whose instance URL host
-// equals the repository host. Connections are host-scoped, matching the
+// covers the repository host. Connections are host-scoped, matching the
 // existing daemon git-credential map that is keyed by instance host.
 func matchVCSConnectionForHost(rows []db.VcsConnection, host string) (db.VcsConnection, bool) {
+	want := canonicalVCSHost(host)
 	for _, row := range rows {
-		if strings.EqualFold(instanceURLHost(row.InstanceUrl), host) {
+		if canonicalVCSHost(instanceURLHost(row.InstanceUrl)) == want {
 			return row, true
 		}
 	}

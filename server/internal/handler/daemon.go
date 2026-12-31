@@ -1540,7 +1540,7 @@ func (h *Handler) daemonGitCredentials(ctx context.Context, workspaceID pgtype.U
 				"error", err)
 			continue
 		}
-		host := instanceURLHost(row.InstanceUrl)
+		host := canonicalVCSHost(instanceURLHost(row.InstanceUrl))
 		if host == "" {
 			continue
 		}
@@ -5249,6 +5249,11 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// quick-create) so every agent running in the workspace sees the same
 	// shared context. Empty string when the owner hasn't set one; the daemon
 	// skips rendering the heading in that case.
+	//
+	// Workspaces default to triggerer attribution; start from "agent" so a
+	// failed workspace lookup can never silently reassign commit authorship
+	// to an individual without confirming the workspace setting.
+	workspaceCommitAuthor := AgentCommitAuthorAgent
 	if ws, err := h.Queries.GetWorkspace(r.Context(), parseUUID(resp.WorkspaceID)); err == nil {
 		resp.WorkspaceSlug = ws.Slug
 		if issueNumber > 0 {
@@ -5262,6 +5267,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				resp.WorkspaceContext = ws.Context.String
 			}
 			resp.AgentGitIdentityMode = workspaceAgentGitIdentityMode(ws.Settings)
+			workspaceCommitAuthor = workspaceAgentCommitAuthor(ws.Settings)
 			if resp.AgentGitIdentityMode == AgentGitIdentityModeBot {
 				// Use the non-blocking cache/env fast path during task claim so a
 				// slow or unreachable GitHub API never stalls batch claiming; live
@@ -5413,6 +5419,20 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		resp.InitiatorGitHubLogin = originator.GitHubLogin
 		resp.InitiatorGitName = originator.GitName
 		resp.InitiatorGitEmail = originator.GitEmail
+		// Commit author attribution. Only the run's AUTHORIZING human
+		// (originator) may own the author field, and only through a
+		// platform-verified identity — never the editable profile fields.
+		// Unattended runs (autopilot without an originator) get no identity
+		// here and keep the Managed Bot author.
+		if resp.AgentGitIdentityMode == AgentGitIdentityModeBot &&
+			workspaceCommitAuthor == AgentCommitAuthorTriggerer && originator.ID != "" {
+			vcsName, vcsEmail, ghName, ghEmail := h.platformCommitIdentity(r.Context(), parseUUID(originator.ID))
+			resp.AgentCommitAuthor = AgentCommitAuthorTriggerer
+			resp.CommitAuthorName = vcsName
+			resp.CommitAuthorEmail = vcsEmail
+			resp.CommitAuthorGitHubName = ghName
+			resp.CommitAuthorGitHubEmail = ghEmail
+		}
 	}
 
 	return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, nil

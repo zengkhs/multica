@@ -1233,3 +1233,87 @@ func TestCheckoutManagedBotPreservesUserPrepareCommitMsgHook(t *testing.T) {
 		t.Fatalf("Managed Bot isolated checkout overwrote custom user hook:\nwant: %q\ngot:  %q", userHook, string(gotIso))
 	}
 }
+
+// TestCheckoutManagedBotTriggererCommitAuthorRealGitCommit verifies the
+// agent_commit_author = "triggerer" end-to-end contract on real Git commits:
+// the author is the platform-verified human (so per-person code metrics count
+// the commit), the committer stays the Managed Bot, and the Agent is credited
+// via the Co-authored-by trailer. Dynamic credentials and worktree isolation
+// must remain unchanged.
+func TestCheckoutTriggererAuthorCommit(t *testing.T) {
+	identityTestEnvironment(t)
+	f := newExistingCheckoutFixture(t, false)
+	gitIdentityCommand(t, "config", "--global", "user.name", "Host Owner")
+	gitIdentityCommand(t, "config", "--global", "user.email", "host@example.com")
+
+	credSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("username=oauth2\npassword=rd_git_token\n"))
+	}))
+	defer credSrv.Close()
+
+	const (
+		humanName      = "Alice Example"
+		humanEmail     = "alice@code.srdcloud.cn"
+		agentTrailer   = "Co-authored-by: Emacs (Multica) <multica-agent@multica.ai>"
+		remoteHTTPSURL = "https://code.srdcloud.cn/acme/demo.git"
+	)
+
+	for _, tc := range []struct {
+		name     string
+		isolated bool
+		taskID   string
+	}{
+		{"linked worktree", false, firstTaskID},
+		{"isolated checkout", true, secondTaskID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wt, err := f.cache.CreateWorktree(WorktreeParams{
+				WorkspaceID:         "ws-1",
+				RepoURL:             f.source,
+				WorkDir:             t.TempDir(),
+				AgentName:           "Emacs",
+				TaskID:              tc.taskID,
+				CoAuthoredByEnabled: true,
+				IsolatedGitMetadata: tc.isolated,
+				GitIdentity: &GitIdentityConfig{
+					AuthorName:          humanName,
+					AuthorEmail:         humanEmail,
+					CommitterName:       humanName,
+					CommitterEmail:      humanEmail,
+					DisableSigning:      true,
+					SourceRepoURL:       "https://code.srdcloud.cn/acme/demo",
+					RemoteHTTPSURL:      remoteHTTPSURL,
+					CredentialHelperURL: credSrv.URL,
+					CredentialScope:     "https://code.srdcloud.cn",
+					CoAuthorTrailer:     agentTrailer,
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateWorktree: %v", err)
+			}
+
+			gitIdentityCommand(t, "-C", wt.Path, "commit", "--allow-empty", "-m", "fix: import")
+			got := gitIdentityCommand(t, "-C", wt.Path, "log", "-1", "--format=%an <%ae>|%cn <%ce>")
+			want := fmt.Sprintf("%s <%s>|%s <%s>", humanName, humanEmail, humanName, humanEmail)
+			if got != want {
+				t.Fatalf("commit identity = %q, want %q", got, want)
+			}
+			body := gitIdentityCommand(t, "-C", wt.Path, "log", "-1", "--format=%B")
+			if !strings.Contains(body, agentTrailer) {
+				t.Fatalf("commit message missing agent Co-authored-by trailer:\n%s", body)
+			}
+			if got := gitIdentityCommand(t, "-C", wt.Path, "config", "--get", "remote.origin.pushurl"); got != remoteHTTPSURL {
+				t.Fatalf("pushurl = %q, want %q", got, remoteHTTPSURL)
+			}
+
+			cmd := exec.Command("git", "-C", wt.Path, "credential", "fill")
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "MULTICA_TOKEN=mat_vcs_scope")
+			cmd.Stdin = strings.NewReader("protocol=https\nhost=code.srdcloud.cn\npath=acme/demo.git\n\n")
+			out, _ := cmd.CombinedOutput()
+			if !strings.Contains(string(out), "username=oauth2\npassword=rd_git_token") {
+				t.Fatalf("dynamic credential helper must stay intact, got:\n%s", out)
+			}
+		})
+	}
+}

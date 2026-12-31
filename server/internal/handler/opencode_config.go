@@ -30,8 +30,10 @@ import (
 // (keyed by user_id + cli) and delivered on the runtime-host daemon's next
 // heartbeat (version > applied_version): the daemon writes the selection file
 // and runs that CLI's helper shipped in the runtime image, then reports the
-// applied version back. Nothing is executed in the container from the server
-// side, and no virtual key ever reaches the server.
+// applied version back. Bootstrapping a fresh runtime-host container resets
+// applied_version so the saved selection is replayed into its empty filesystem.
+// Nothing is executed in the container from the server side, and no virtual
+// key ever reaches the server.
 
 const (
 	cliConfigOpencode             = "opencode"

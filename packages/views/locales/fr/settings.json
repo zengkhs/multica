@@ -2240,7 +2240,15 @@
       "upgrade_description": "Unifiez le comportement local et cloud sous multica[bot] pour éviter les erreurs d'attribution sur les nœuds partagés. Réversible à tout moment.",
       "upgrade_action": "Basculer",
       "toast_updated": "Mode d'identité Git des agents mis à jour",
-      "toast_failed": "Échec de la mise à jour du mode d'identité Git"
+      "toast_failed": "Échec de la mise à jour du mode d'identité Git",
+      "commit_author_title": "Auteur du commit",
+      "commit_author_description": "Qui est l'auteur et le committer du commit en mode Managed Bot. Les identifiants de push et l'isolation ne changent pas.",
+      "commit_author_agent_label": "Agent",
+      "commit_author_agent_description": "Les commits sont attribués à l'agent comme auteur et committer, et la personne demandeuse est créditée via Co-authored-by.",
+      "commit_author_triggerer_label": "Personne demandeuse (par défaut)",
+      "commit_author_triggerer_description": "Les commits sont attribués à la personne qui a demandé l'exécution comme auteur et committer, avec l'e-mail de son compte GitHub ou Git auto-hébergé lié — jamais un champ de profil modifiable. Les push utilisent toujours les identifiants du bot géré. Les exécutions sans personne demandeuse (autopilotes sans surveillance) ou sans compte de plateforme lié conservent l'identité de l'agent. Passez à Agent si vous préférez attribuer les commits à l'agent.",
+      "commit_author_toast_updated": "Attribution de l'auteur du commit mise à jour",
+      "commit_author_toast_failed": "Échec de la mise à jour de l'attribution de l'auteur du commit"
     },
     "apps_pointer_text": "Vous cherchez Gmail, Linear ou Notion ? Les apps externes se trouvent dans Applications connectées.",
     "apps_pointer_action": "Ouvrir les apps"

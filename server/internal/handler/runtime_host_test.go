@@ -180,6 +180,43 @@ func TestRuntimeHostBootstrapExchangeAndReplay(t *testing.T) {
 	testutil.Call(t, h.BootstrapRuntimeHost, unknown).Want(http.StatusForbidden)
 }
 
+func TestRuntimeHostBootstrapResetsCliConfigAppliedVersion(t *testing.T) {
+	requireRuntimeHostSchema(t)
+	requireOpencodeConfigSchema(t)
+	box := rdcloudTestBox(t)
+	userID, wsID := seedRuntimeHostUser(t, box, "rh-cli-reset@example.com", "rh-sub-cli-reset")
+	h := newRuntimeHostTestHandler(box)
+
+	if _, err := testPool.Exec(context.Background(), `
+		INSERT INTO runtime_host_cli_config (user_id, cli, models, mcps, version, applied_version, applied_at, last_error, updated_at)
+		VALUES ($1, 'opencode', ARRAY['GLM-5.3-TokenPlan'], ARRAY[]::text[], 4, 4, now(), 'stale error', now())`,
+		parseUUID(userID)); err != nil {
+		t.Fatalf("seed cli config: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM runtime_host_cli_config WHERE user_id = $1`, parseUUID(userID))
+	})
+
+	secret := "test-secret-" + userID[:8]
+	insertProvisioningHost(t, userID, wsID, secret, time.Now().Add(5*time.Minute).UTC())
+	req := testutil.JSONRequest(http.MethodPost, "/api/runtime-hosts/bootstrap", map[string]string{"secret": secret})
+	testutil.Call(t, h.BootstrapRuntimeHost, req).Want(http.StatusOK)
+
+	var version, appliedVersion int64
+	var appliedAt pgtype.Timestamptz
+	var lastError string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT version, applied_version, applied_at, last_error
+		FROM runtime_host_cli_config WHERE user_id = $1 AND cli = 'opencode'`,
+		parseUUID(userID)).Scan(&version, &appliedVersion, &appliedAt, &lastError); err != nil {
+		t.Fatalf("read cli config: %v", err)
+	}
+	if version != 4 || appliedVersion != 0 || appliedAt.Valid || lastError != "" {
+		t.Fatalf("cli config after bootstrap = version:%d applied:%d applied_at:%v error:%q, want 4/0/null/empty",
+			version, appliedVersion, appliedAt.Valid, lastError)
+	}
+}
+
 func TestRuntimeHostBootstrapRejectsExpiredSecretAndDeadBinding(t *testing.T) {
 	requireRuntimeHostSchema(t)
 	box := rdcloudTestBox(t)

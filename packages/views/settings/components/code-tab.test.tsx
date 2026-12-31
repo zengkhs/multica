@@ -434,6 +434,45 @@ describe("CodeTab — pull requests", () => {
     expect(screen.getByRole("radio", { name: /Runtime host Git identity/i })).toBeDisabled();
   });
 
+  it("defaults commit author to the requesting person and lets admins opt back into the agent", async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<CodeTab />, { wrapper: Wrapper });
+    // Commit author choice is only meaningful with Managed Bot identity.
+    expect(screen.queryByRole("radio", { name: /Requesting person/i })).toBeNull();
+    unmount();
+
+    workspaceRef.current = {
+      ...workspaceRef.current,
+      settings: { agent_git_identity_mode: "bot" },
+    };
+    mockUpdateWorkspace.mockResolvedValueOnce({
+      ...workspaceRef.current,
+      settings: { agent_git_identity_mode: "bot", agent_commit_author: "agent" },
+    });
+
+    render(<CodeTab />, { wrapper: Wrapper });
+
+    const commitAuthorGroup = screen.getByRole("radiogroup", { name: "Commit author" });
+    const agentRadio = within(commitAuthorGroup).getByRole("radio", { name: /^AgentCommits/i });
+    const triggererRadio = within(commitAuthorGroup).getByRole("radio", {
+      name: /^Requesting person \(default\)/i,
+    });
+    const [firstRadio] = within(commitAuthorGroup).getAllByRole("radio");
+    expect(firstRadio).toBe(triggererRadio);
+    expect(triggererRadio).toHaveAttribute("aria-checked", "true");
+    expect(agentRadio).toHaveAttribute("aria-checked", "false");
+
+    await user.click(agentRadio);
+    await waitFor(() => {
+      expect(mockUpdateWorkspace).toHaveBeenCalledWith("workspace-1", {
+        settings: {
+          agent_git_identity_mode: "bot",
+          agent_commit_author: "agent",
+        },
+      });
+    });
+  });
+
   it("shows conditional permission update notice only for installations missing permissions", () => {
     installationsRef.current = {
       installations: [

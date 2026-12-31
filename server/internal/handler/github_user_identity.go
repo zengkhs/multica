@@ -23,6 +23,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/multica-ai/multica/server/internal/commitauthor"
 	"github.com/multica-ai/multica/server/internal/qoderruntime"
 	"github.com/multica-ai/multica/server/internal/srdcloud"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -39,6 +40,19 @@ const (
 
 	agentGitIdentityModeKey = "agent_git_identity_mode"
 	maxGitIdentityFieldLen  = srdcloud.MaxGitIdentityFieldLen
+
+	// AgentCommitAuthorAgent opts out of attributing commits to the run's
+	// authorizing human and keeps the Managed Bot identity as commit author.
+	AgentCommitAuthorAgent = "agent"
+	// AgentCommitAuthorTriggerer makes the run's authorizing human the commit
+	// author while the Managed Bot stays the committer. Push credentials,
+	// worktree isolation and the cross-user guard are untouched; only "who
+	// wrote this" changes, so per-person commit metrics that read the author
+	// email (code assessment, contribution reports) count agent work for the
+	// human who authorized the run.
+	AgentCommitAuthorTriggerer = "triggerer"
+
+	agentCommitAuthorKey = "agent_commit_author"
 
 	githubAppSlugCacheTTL         = 15 * time.Minute
 	githubBotUserCacheTTL         = 1 * time.Hour
@@ -251,6 +265,38 @@ func validateAgentGitIdentityModeSetting(incoming map[string]any) error {
 	mode, ok := raw.(string)
 	if !ok || (mode != AgentGitIdentityModeBot && mode != AgentGitIdentityModeHost) {
 		return fmt.Errorf("%s must be %q or %q", agentGitIdentityModeKey, AgentGitIdentityModeBot, AgentGitIdentityModeHost)
+	}
+	return nil
+}
+
+// workspaceAgentCommitAuthor extracts the workspace's commit-author choice.
+// Absent or unknown values default to AgentCommitAuthorTriggerer so commits
+// count toward the run's authorizing human by default; an explicit "agent"
+// opts back into the Managed Bot author.
+func workspaceAgentCommitAuthor(settings json.RawMessage) string {
+	if len(settings) == 0 {
+		return AgentCommitAuthorTriggerer
+	}
+	var parsed struct {
+		Author string `json:"agent_commit_author"`
+	}
+	if err := json.Unmarshal(settings, &parsed); err != nil {
+		return AgentCommitAuthorTriggerer
+	}
+	if parsed.Author == AgentCommitAuthorAgent {
+		return AgentCommitAuthorAgent
+	}
+	return AgentCommitAuthorTriggerer
+}
+
+func validateAgentCommitAuthorSetting(incoming map[string]any) error {
+	raw, exists := incoming[agentCommitAuthorKey]
+	if !exists || raw == nil {
+		return nil
+	}
+	author, ok := raw.(string)
+	if !ok || (author != AgentCommitAuthorAgent && author != AgentCommitAuthorTriggerer) {
+		return fmt.Errorf("%s must be %q or %q", agentCommitAuthorKey, AgentCommitAuthorAgent, AgentCommitAuthorTriggerer)
 	}
 	return nil
 }
@@ -631,15 +677,7 @@ func resolveGitHubBotUserByID(ctx context.Context, userID int64) (botUserLookup,
 }
 
 func githubNoreplyEmail(userID pgtype.Int8, login pgtype.Text) *string {
-	if !userID.Valid || userID.Int64 <= 0 || !login.Valid {
-		return nil
-	}
-	trimmed := strings.TrimSpace(login.String)
-	if trimmed == "" {
-		return nil
-	}
-	v := fmt.Sprintf("%d+%s@users.noreply.github.com", userID.Int64, trimmed)
-	return &v
+	return commitauthor.GitHubNoreplyEmail(userID, login)
 }
 
 // effectiveUserGitIdentity returns the user's confirmed Git co-author name and

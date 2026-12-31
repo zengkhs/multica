@@ -352,11 +352,19 @@ type activeRepoCheckoutTask struct {
 	AgentGitIdentityMode string
 	GitHubBotName        string
 	GitHubBotEmail       string
-	RuntimeID            string
-	ConnectedApps        []runtimeapps.ConnectedApp
-	AppsGatewayToken     string
-	TaskCtx              context.Context
-	turnCancel           context.CancelFunc
+	// Commit author attribution, as resolved by the server for this run's
+	// authorizing human. Only consulted in "triggerer" mode; see
+	// commitAuthorForHost.
+	AgentCommitAuthor       string
+	CommitAuthorName        string
+	CommitAuthorEmail       string
+	CommitAuthorGitHubName  string
+	CommitAuthorGitHubEmail string
+	RuntimeID               string
+	ConnectedApps           []runtimeapps.ConnectedApp
+	AppsGatewayToken        string
+	TaskCtx                 context.Context
+	turnCancel              context.CancelFunc
 }
 
 // registerActiveRepoCheckoutTask binds checkout identity to the active task.
@@ -985,6 +993,18 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 						trailer = fmt.Sprintf("Co-authored-by: %s <%s>", coName, email)
 					}
 				}
+				// Triggerer attribution: the authorizing human becomes both
+				// author and committer (platform-verified identity only), while
+				// push credentials, isolation and the cross-user guard stay
+				// with the managed bot, and the agent is credited through the
+				// trailer.
+				authorEmail := botEmail
+				committerName, committerEmail := botLogin, botEmail
+				if humanName, humanEmail, ok := commitAuthorForHost(activeTask, true); ok {
+					authorName, authorEmail = humanName, humanEmail
+					committerName, committerEmail = humanName, humanEmail
+					trailer = managedAgentCoAuthorTrailer(req.AgentName, botEmail)
+				}
 				var credHelperURL string
 				if d.cfg.HealthPort > 0 && tokenResp.Owner != "" && tokenResp.Repo != "" {
 					credHelperURL = fmt.Sprintf("http://127.0.0.1:%d/repo/git-credential", d.cfg.HealthPort)
@@ -995,9 +1015,9 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 				}
 				gitIdentity = &repocache.GitIdentityConfig{
 					AuthorName:          authorName,
-					AuthorEmail:         botEmail,
-					CommitterName:       botLogin,
-					CommitterEmail:      botEmail,
+					AuthorEmail:         authorEmail,
+					CommitterName:       committerName,
+					CommitterEmail:      committerEmail,
 					DisableSigning:      true,
 					SourceRepoURL:       req.URL,
 					RemoteHTTPSURL:      remoteHTTPS,
@@ -1138,6 +1158,46 @@ func managedBotCoAuthorTrailer(task activeRepoCheckoutTask) string {
 	return repocache.CoAuthorTrailerNone
 }
 
+// commitAuthorForHost returns the commit author identity for this checkout
+// when the workspace attributes commits to the run's authorizing human
+// (agent_commit_author = "triggerer"), or ok=false to keep the Managed Bot
+// author.
+//
+// Both name and email must come from the server-resolved, platform-verified
+// pair for THIS remote's host. A missing pair means the authorizing human has
+// no bound platform account there (or the run has no human originator at all,
+// e.g. an unattended autopilot), and the bot author is kept rather than
+// inventing an identity. Nothing is read from the host machine, the container
+// environment or a local git config, so an agent cannot attribute commits to
+// another person.
+func commitAuthorForHost(task activeRepoCheckoutTask, githubRemote bool) (name, email string, ok bool) {
+	if strings.TrimSpace(task.AgentCommitAuthor) != "triggerer" {
+		return "", "", false
+	}
+	if githubRemote {
+		name = strings.TrimSpace(task.CommitAuthorGitHubName)
+		email = strings.TrimSpace(task.CommitAuthorGitHubEmail)
+	} else {
+		name = strings.TrimSpace(task.CommitAuthorName)
+		email = strings.TrimSpace(task.CommitAuthorEmail)
+	}
+	if name == "" || email == "" {
+		return "", "", false
+	}
+	return name, email, true
+}
+
+// managedAgentCoAuthorTrailer credits the agent when a human is the commit
+// author. Without it, "this commit was written by an agent" would no longer be
+// visible in the identity layer once the author becomes the human.
+func managedAgentCoAuthorTrailer(agentName, botEmail string) string {
+	email := strings.TrimSpace(botEmail)
+	if email == "" {
+		return repocache.CoAuthorTrailerNone
+	}
+	return fmt.Sprintf("Co-authored-by: %s <%s>", managedBotAuthorName(agentName), email)
+}
+
 // resolveManagedBotGitIdentity builds the worktree-private Git identity and
 // credential wiring for a Managed Bot checkout. GitHub remotes mint a
 // short-lived App installation token; other hosts (研发云 and other VCS
@@ -1198,18 +1258,26 @@ func (d *Daemon) resolveManagedBotGitIdentity(ctx context.Context, task activeRe
 		if tokenResp.Owner != "" && tokenResp.Repo != "" {
 			remoteHTTPS = fmt.Sprintf("https://github.com/%s/%s.git", tokenResp.Owner, tokenResp.Repo)
 		}
+		commitAuthorName, commitAuthorEmail := authorName, botEmail
+		committerName, committerEmail := botLogin, botEmail
+		commitTrailer := trailer
+		if humanName, humanEmail, ok := commitAuthorForHost(task, true); ok {
+			commitAuthorName, commitAuthorEmail = humanName, humanEmail
+			committerName, committerEmail = humanName, humanEmail
+			commitTrailer = managedAgentCoAuthorTrailer(agentName, botEmail)
+		}
 		return &repocache.GitIdentityConfig{
-			AuthorName:          authorName,
-			AuthorEmail:         botEmail,
-			CommitterName:       botLogin,
-			CommitterEmail:      botEmail,
+			AuthorName:          commitAuthorName,
+			AuthorEmail:         commitAuthorEmail,
+			CommitterName:       committerName,
+			CommitterEmail:      committerEmail,
 			DisableSigning:      true,
 			SourceRepoURL:       repoURL,
 			RemoteHTTPSURL:      remoteHTTPS,
 			GitHubOwner:         tokenResp.Owner,
 			GitHubRepo:          tokenResp.Repo,
 			CredentialHelperURL: credHelper,
-			CoAuthorTrailer:     trailer,
+			CoAuthorTrailer:     commitTrailer,
 		}, "", nil
 	}
 
@@ -1243,17 +1311,25 @@ func (d *Daemon) resolveManagedBotGitIdentity(ctx context.Context, task activeRe
 	if credScope != "" {
 		credHelper = credHelperURL
 	}
+	commitAuthorName, commitAuthorEmail := authorName, botEmail
+	committerName, committerEmail := botLogin, botEmail
+	commitTrailer := trailer
+	if humanName, humanEmail, ok := commitAuthorForHost(task, false); ok {
+		commitAuthorName, commitAuthorEmail = humanName, humanEmail
+		committerName, committerEmail = humanName, humanEmail
+		commitTrailer = managedAgentCoAuthorTrailer(agentName, botEmail)
+	}
 	return &repocache.GitIdentityConfig{
-		AuthorName:          authorName,
-		AuthorEmail:         botEmail,
-		CommitterName:       botLogin,
-		CommitterEmail:      botEmail,
+		AuthorName:          commitAuthorName,
+		AuthorEmail:         commitAuthorEmail,
+		CommitterName:       committerName,
+		CommitterEmail:      committerEmail,
 		DisableSigning:      true,
 		SourceRepoURL:       repoURL,
 		RemoteHTTPSURL:      remoteHTTPS,
 		CredentialHelperURL: credHelper,
 		CredentialScope:     credScope,
-		CoAuthorTrailer:     trailer,
+		CoAuthorTrailer:     commitTrailer,
 	}, "", nil
 }
 

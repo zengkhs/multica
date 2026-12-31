@@ -2222,7 +2222,15 @@
       "upgrade_description": "ローカルとクラウドの Git ID を multica[bot] に統一し、共有ランタイムでの帰属ずれを防ぎます。いつでも戻せます。",
       "upgrade_action": "今すぐ切り替え",
       "toast_updated": "エージェントの Git ID モードを更新しました",
-      "toast_failed": "エージェントの Git ID モードの更新に失敗しました"
+      "toast_failed": "エージェントの Git ID モードの更新に失敗しました",
+      "commit_author_title": "コミット作者の帰属",
+      "commit_author_description": "マネージド Bot モードで、コミットの作者とコミッターを誰にするかを設定します。プッシュ認証情報と分離ポリシーは変わりません。",
+      "commit_author_agent_label": "エージェント",
+      "commit_author_agent_description": "コミットの作者とコミッターはエージェントになり、依頼者は Co-authored-by で帰属されます。",
+      "commit_author_triggerer_label": "依頼者（デフォルト）",
+      "commit_author_triggerer_description": "コミットの作者とコミッターは実行を依頼した人になり、連携済みの GitHub またはセルフホスト Git アカウントのメールアドレスを使用します。プロフィールで編集できるフィールドは使用せず、プッシュにはマネージド Bot の認証情報を引き続き使用します。依頼者のいない実行（無人のオートパイロット）やプラットフォームアカウント未連携の場合はエージェントのままです。エージェント名義にする場合は「エージェント」に切り替えてください。",
+      "commit_author_toast_updated": "コミット作者の帰属を更新しました",
+      "commit_author_toast_failed": "コミット作者の帰属の更新に失敗しました"
     },
     "apps_pointer_text": "Gmail、Linear、Notion などの外部アプリは「アプリ連携」ページで管理できます。",
     "apps_pointer_action": "アプリを開く"

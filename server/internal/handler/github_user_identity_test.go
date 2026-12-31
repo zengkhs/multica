@@ -57,6 +57,38 @@ func TestValidateAgentGitIdentityModeSetting(t *testing.T) {
 	}
 }
 
+func TestValidateAgentCommitAuthorSetting(t *testing.T) {
+	if err := validateAgentCommitAuthorSetting(map[string]any{}); err != nil {
+		t.Fatalf("unexpected error for absent key: %v", err)
+	}
+	if err := validateAgentCommitAuthorSetting(map[string]any{"agent_commit_author": "agent"}); err != nil {
+		t.Fatalf("unexpected error for agent: %v", err)
+	}
+	if err := validateAgentCommitAuthorSetting(map[string]any{"agent_commit_author": "triggerer"}); err != nil {
+		t.Fatalf("unexpected error for triggerer: %v", err)
+	}
+	if err := validateAgentCommitAuthorSetting(map[string]any{"agent_commit_author": "invalid"}); err == nil {
+		t.Fatal("expected error for invalid author")
+	}
+	if err := validateAgentCommitAuthorSetting(map[string]any{"agent_commit_author": 123}); err == nil {
+		t.Fatal("expected error for non-string author")
+	}
+	for _, tc := range []struct {
+		settings string
+		want     string
+	}{
+		{`{}`, AgentCommitAuthorTriggerer},
+		{`{"agent_commit_author":"agent"}`, AgentCommitAuthorAgent},
+		{`{"agent_commit_author":"triggerer"}`, AgentCommitAuthorTriggerer},
+		{`{"agent_commit_author":"unknown"}`, AgentCommitAuthorTriggerer},
+		{`not json`, AgentCommitAuthorTriggerer},
+	} {
+		if got := workspaceAgentCommitAuthor(json.RawMessage(tc.settings)); got != tc.want {
+			t.Fatalf("workspaceAgentCommitAuthor(%s) = %q, want %q", tc.settings, got, tc.want)
+		}
+	}
+}
+
 func TestEffectiveUserGitIdentity_NeverUsesLoginEmail(t *testing.T) {
 	// Neither GitHub nor manual email configured -> empty (never falls back to login email).
 	name, email := effectiveUserGitIdentity("Alice", pgtype.Int8{}, pgtype.Text{}, pgtype.Text{}, pgtype.Text{})

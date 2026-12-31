@@ -2222,7 +2222,15 @@
       "upgrade_description": "로컬과 클라우드 Git 신원을 multica[bot]으로 통일해 공유 런타임에서 귀속 오류를 방지합니다. 언제든 되돌릴 수 있습니다.",
       "upgrade_action": "지금 전환",
       "toast_updated": "에이전트 Git 신원 모드가 업데이트되었습니다",
-      "toast_failed": "에이전트 Git 신원 모드 업데이트에 실패했습니다"
+      "toast_failed": "에이전트 Git 신원 모드 업데이트에 실패했습니다",
+      "commit_author_title": "커밋 작성자 귀속",
+      "commit_author_description": "Managed Bot 모드에서 커밋 작성자와 커미터를 누구로 할지 정합니다. 푸시 자격 증명과 격리 정책은 그대로입니다.",
+      "commit_author_agent_label": "에이전트",
+      "commit_author_agent_description": "커밋 작성자와 커미터는 에이전트이며 요청자는 Co-authored-by로 귀속됩니다.",
+      "commit_author_triggerer_label": "요청자(기본값)",
+      "commit_author_triggerer_description": "커밋 작성자와 커미터는 실행을 요청한 사람이 되며, 연동된 GitHub 또는 자체 호스팅 Git 계정 이메일을 사용합니다. 프로필에서 편집할 수 있는 필드는 사용하지 않으며 푸시에는 관리형 Bot 자격 증명을 계속 사용합니다. 요청자가 없는 실행(무인 자동 실행)이나 플랫폼 계정이 연동되지 않은 경우에는 에이전트 신원을 유지합니다. 에이전트 명의로 하려면 '에이전트'로 전환하세요.",
+      "commit_author_toast_updated": "커밋 작성자 귀속을 업데이트했습니다",
+      "commit_author_toast_failed": "커밋 작성자 귀속 업데이트에 실패했습니다"
     },
     "apps_pointer_text": "Gmail, Linear, Notion 같은 외부 앱은 연결된 앱 페이지에서 관리할 수 있습니다.",
     "apps_pointer_action": "앱 열기"

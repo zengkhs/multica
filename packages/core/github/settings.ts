@@ -2,6 +2,14 @@ import type { Workspace } from "../types";
 
 export type AgentGitIdentityMode = "bot" | "host";
 
+/**
+ * Who owns the commit author and committer fields in Managed Bot mode.
+ * `"agent"` keeps `<AgentName> (Multica)` as author and the bot as committer;
+ * `"triggerer"` makes the run's authorizing human both author and committer
+ * while push credentials stay with the managed bot.
+ */
+export type AgentCommitAuthor = "agent" | "triggerer";
+
 export interface GitHubSettings {
   /** Master switch. When false, every GitHub integration affordance and side-effect is gated off. */
   enabled: boolean;
@@ -29,6 +37,13 @@ export interface GitHubSettings {
    * changing commit/PR behavior until opted in.
    */
   agentGitIdentityMode: AgentGitIdentityMode;
+  /**
+   * Commit author attribution under Managed Bot identity. Defaults to
+   * `"triggerer"` so commits count toward the run's authorizing human
+   * (server-resolved, platform account only) while the bot stays committer;
+   * `"agent"` opts out and keeps the bot as author.
+   */
+  agentCommitAuthor: AgentCommitAuthor;
 }
 
 /**
@@ -42,6 +57,8 @@ export function deriveGitHubSettings(
   const enabled = s.github_enabled !== false;
   const agentGitIdentityMode: AgentGitIdentityMode =
     s.agent_git_identity_mode === "bot" ? "bot" : "host";
+  const agentCommitAuthor: AgentCommitAuthor =
+    s.agent_commit_author === "agent" ? "agent" : "triggerer";
   return {
     enabled,
     // The PR sidebar and auto-linking span every Git provider, so the GitHub
@@ -50,6 +67,7 @@ export function deriveGitHubSettings(
     coAuthor: enabled && s.co_authored_by_enabled !== false,
     autoLinkPRs: s.github_auto_link_prs_enabled !== false,
     agentGitIdentityMode,
+    agentCommitAuthor,
   };
 }
 

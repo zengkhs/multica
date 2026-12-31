@@ -130,8 +130,9 @@ func perTurnContextBlocks(task Task, opts promptOpts) string {
 	if task.Agent != nil {
 		agentName = task.Agent.Name
 	}
-	gitIdentity := execenv.BuildGitIdentityBlockWithAuth(
+	gitIdentity := execenv.BuildGitIdentityBlockWithCommitAuthor(
 		task.AgentGitIdentityMode,
+		task.AgentCommitAuthor,
 		agentName,
 		task.InitiatorName,
 		task.InitiatorGitHubLogin,

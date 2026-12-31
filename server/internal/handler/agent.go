@@ -739,6 +739,19 @@ type AgentTaskResponse struct {
 	AgentGitIdentityMode string `json:"agent_git_identity_mode,omitempty"`
 	GitHubBotName        string `json:"github_bot_name,omitempty"`
 	GitHubBotEmail       string `json:"github_bot_email,omitempty"`
+	// Commit author attribution (agent_commit_author). AgentCommitAuthor is
+	// "agent" (default) or "triggerer"; the CommitAuthor* pairs carry the
+	// authorizing human's platform-verified identity for that host and are only
+	// populated in "triggerer" mode. They are resolved server-side and never
+	// from the user-editable profile git_name / git_email, so a user cannot
+	// attribute someone else's commits to themselves. Empty pairs mean no
+	// platform account is bound for that host and the daemon keeps the bot
+	// author. Older daemons ignore all of these and keep the bot author.
+	AgentCommitAuthor       string `json:"agent_commit_author,omitempty"`
+	CommitAuthorName        string `json:"commit_author_name,omitempty"`
+	CommitAuthorEmail       string `json:"commit_author_email,omitempty"`
+	CommitAuthorGitHubName  string `json:"commit_author_github_name,omitempty"`
+	CommitAuthorGitHubEmail string `json:"commit_author_github_email,omitempty"`
 }
 
 // TaskAttribution is the wire shape of a run's accountable-human provenance

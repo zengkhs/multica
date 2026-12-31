@@ -650,3 +650,276 @@ func TestRepoCheckoutHandler_BlocksUnattendedAutopilotOwnedByOtherUser(t *testin
 		t.Fatalf("status = %d, want 403 Forbidden; body = %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCommitAuthorForHost(t *testing.T) {
+	task := activeRepoCheckoutTask{
+		AgentCommitAuthor:       "triggerer",
+		CommitAuthorName:        "Alice",
+		CommitAuthorEmail:       "alice@code.srdcloud.cn",
+		CommitAuthorGitHubName:  "alice-gh",
+		CommitAuthorGitHubEmail: "42+alice-gh@users.noreply.github.com",
+	}
+	name, email, ok := commitAuthorForHost(task, false)
+	if !ok || name != "Alice" || email != "alice@code.srdcloud.cn" {
+		t.Fatalf("VCS commit author = (%q, %q, %v), want (Alice, alice@code.srdcloud.cn, true)", name, email, ok)
+	}
+	name, email, ok = commitAuthorForHost(task, true)
+	if !ok || name != "alice-gh" || email != "42+alice-gh@users.noreply.github.com" {
+		t.Fatalf("GitHub commit author = (%q, %q, %v), want (alice-gh, 42+alice-gh@users.noreply.github.com, true)", name, email, ok)
+	}
+
+	// Default mode keeps the bot author.
+	task.AgentCommitAuthor = "agent"
+	if _, _, ok := commitAuthorForHost(task, false); ok {
+		t.Fatal("default agent mode must not override the commit author")
+	}
+
+	// Triggerer mode with no platform-verified identity for this host falls back.
+	task.AgentCommitAuthor = "triggerer"
+	task.CommitAuthorEmail = ""
+	if _, _, ok := commitAuthorForHost(task, false); ok {
+		t.Fatal("missing VCS identity must fall back to the bot author")
+	}
+	task.CommitAuthorGitHubName = ""
+	if _, _, ok := commitAuthorForHost(task, true); ok {
+		t.Fatal("missing GitHub name must fall back to the bot author")
+	}
+}
+
+func TestBuildGitIdentityBlock_TriggererCommitAuthor(t *testing.T) {
+	got := execenv.BuildGitIdentityBlockWithCommitAuthor(
+		"bot", "triggerer", "Emacs", "Alice", "alice-gh", "MUL-1", "", execenv.GitHubCLIAuthDefault,
+	)
+	if !strings.Contains(got, "commits attributed to the requesting human") ||
+		!strings.Contains(got, "authored and committed as the person who requested this run") ||
+		!strings.Contains(got, "push credentials stay with the managed bot") ||
+		!strings.Contains(got, "`--committer`") ||
+		!strings.Contains(got, "even when asked") {
+		t.Fatalf("unexpected triggerer git identity block:/n%s", got)
+	}
+}
+
+// In triggerer author mode, the authorizing human is both author and committer
+// (platform-verified identity only), and the agent is credited through the
+// Co-authored-by trailer. Push credentials and worktree isolation must remain
+// identical to bot mode.
+func TestRepoCheckoutHandler_TriggererCommitAuthorOnVCS(t *testing.T) {
+	const repoURL = "https://code.srdcloud.cn/acme/demo"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/daemon/workspaces/ws-1/repos" {
+			_ = json.NewEncoder(w).Encode(WorkspaceReposResponse{
+				WorkspaceID:  "ws-1",
+				Repos:        []RepoData{{URL: repoURL}},
+				ReposVersion: "v1",
+				Settings:     json.RawMessage(`{"agent_git_identity_mode":"bot","agent_commit_author":"triggerer"}`),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(VCSRepoTokenResponse{
+			Managed:  true,
+			Provider: "rdcloud",
+			Token:    "rd_git_token",
+			Username: "oauth2",
+			BotLogin: "multica-agent",
+			BotEmail: "multica-agent@multica.ai",
+			CloneURL: "https://code.srdcloud.cn/acme/demo.git",
+		})
+	}))
+	defer server.Close()
+
+	workDir := t.TempDir()
+	cache := &recordingRepoCache{lookupPath: t.TempDir()}
+	d := newTestDaemonForHealth(t, server.URL)
+	d.repoCache = cache
+	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "v1", []RepoData{{URL: repoURL}},
+		json.RawMessage(`{"agent_git_identity_mode":"bot","agent_commit_author":"triggerer"}`))
+	d.registerActiveRepoCheckoutTask("mat_triggerer", activeRepoCheckoutTask{
+		WorkspaceID:          "ws-1",
+		TaskID:               "task-1",
+		AgentName:            "Emacs",
+		WorkDir:              workDir,
+		RuntimeOwnerID:       "owner-1",
+		InitiatorID:          "other-user-2",
+		InitiatorName:        "Alice",
+		InitiatorGitName:     "Alice",
+		InitiatorGitEmail:    "editable@example.com",
+		AgentGitIdentityMode: "bot",
+		AgentCommitAuthor:    "triggerer",
+		CommitAuthorName:     "Alice",
+		CommitAuthorEmail:    "alice@code.srdcloud.cn",
+	})
+
+	payload, _ := json.Marshal(repoCheckoutRequest{
+		URL:         repoURL,
+		WorkspaceID: "ws-1",
+		TaskID:      "task-1",
+		WorkDir:     workDir,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer mat_triggerer")
+	rec := httptest.NewRecorder()
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	if len(cache.params) != 1 || cache.params[0].GitIdentity == nil {
+		t.Fatalf("expected 1 worktree call with GitIdentity, got %+v", cache.params)
+	}
+	gid := cache.params[0].GitIdentity
+	if gid.AuthorName != "Alice" || gid.AuthorEmail != "alice@code.srdcloud.cn" {
+		t.Fatalf("unexpected author identity: %+v", gid)
+	}
+	if gid.CommitterName != "Alice" || gid.CommitterEmail != "alice@code.srdcloud.cn" {
+		t.Fatalf("unexpected committer identity: %+v", gid)
+	}
+	if gid.CoAuthorTrailer != "Co-authored-by: Emacs (Multica) <multica-agent@multica.ai>" {
+		t.Fatalf("unexpected trailer: %q", gid.CoAuthorTrailer)
+	}
+	if gid.CredentialHelperURL != "http://127.0.0.1:19514/repo/git-credential" ||
+		gid.CredentialScope != "https://code.srdcloud.cn" {
+		t.Fatalf("managed credentials must be unchanged: %+v", gid)
+	}
+}
+
+// The GitHub App branch must also attribute both author and committer to the
+// platform-verified triggering human while retaining the bot credentials.
+func TestRepoCheckoutHandler_TriggererCommitAuthorOnGitHub(t *testing.T) {
+	const repoURL = "https://github.com/multica-ai/multica"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/daemon/workspaces/ws-1/repos" {
+			_ = json.NewEncoder(w).Encode(WorkspaceReposResponse{
+				WorkspaceID:  "ws-1",
+				Repos:        []RepoData{{URL: repoURL}},
+				ReposVersion: "v1",
+				Settings:     json.RawMessage(`{"agent_git_identity_mode":"bot","agent_commit_author":"triggerer"}`),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(GitHubRepoTokenResponse{
+			Managed:  true,
+			Token:    "ghs_live_token",
+			BotLogin: "multica[bot]",
+			BotEmail: "123+multica[bot]@users.noreply.github.com",
+			Owner:    "multica-ai",
+			Repo:     "multica",
+		})
+	}))
+	defer server.Close()
+
+	workDir := t.TempDir()
+	cache := &recordingRepoCache{lookupPath: t.TempDir()}
+	d := newTestDaemonForHealth(t, server.URL)
+	d.repoCache = cache
+	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "v1", []RepoData{{URL: repoURL}},
+		json.RawMessage(`{"agent_git_identity_mode":"bot","agent_commit_author":"triggerer"}`))
+	d.registerActiveRepoCheckoutTask("mat_triggerer_gh", activeRepoCheckoutTask{
+		WorkspaceID:             "ws-1",
+		TaskID:                  "task-1",
+		AgentName:               "Emacs",
+		WorkDir:                 workDir,
+		RuntimeOwnerID:          "owner-1",
+		InitiatorID:             "other-user-2",
+		InitiatorName:           "Alice",
+		InitiatorGitEmail:       "editable@example.com",
+		AgentGitIdentityMode:    "bot",
+		AgentCommitAuthor:       "triggerer",
+		CommitAuthorGitHubName:  "alice-gh",
+		CommitAuthorGitHubEmail: "42+alice-gh@users.noreply.github.com",
+	})
+
+	payload, _ := json.Marshal(repoCheckoutRequest{
+		URL:         repoURL,
+		WorkspaceID: "ws-1",
+		TaskID:      "task-1",
+		WorkDir:     workDir,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer mat_triggerer_gh")
+	rec := httptest.NewRecorder()
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	gid := cache.params[0].GitIdentity
+	if gid.AuthorName != "alice-gh" || gid.AuthorEmail != "42+alice-gh@users.noreply.github.com" ||
+		gid.CommitterName != "alice-gh" || gid.CommitterEmail != "42+alice-gh@users.noreply.github.com" {
+		t.Fatalf("unexpected triggerer author/committer identity: %+v", gid)
+	}
+	if gid.CoAuthorTrailer != "Co-authored-by: Emacs (Multica) <123+multica[bot]@users.noreply.github.com>" {
+		t.Fatalf("unexpected trailer: %q", gid.CoAuthorTrailer)
+	}
+	if gid.CredentialHelperURL != "http://127.0.0.1:19514/repo/git-credential" ||
+		gid.RemoteHTTPSURL != "https://github.com/multica-ai/multica.git" {
+		t.Fatalf("managed credentials must be unchanged: %+v", gid)
+	}
+}
+
+// Triggerer mode without a platform-verified identity (e.g. an unattended run
+// or a member with no bound platform account) must keep the bot author, never
+// the editable profile email.
+func TestRepoCheckoutHandler_TriggererAuthorFallsBackWithoutPlatformIdentity(t *testing.T) {
+	const repoURL = "https://code.srdcloud.cn/acme/demo"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/daemon/workspaces/ws-1/repos" {
+			_ = json.NewEncoder(w).Encode(WorkspaceReposResponse{
+				WorkspaceID:  "ws-1",
+				Repos:        []RepoData{{URL: repoURL}},
+				ReposVersion: "v1",
+				Settings:     json.RawMessage(`{"agent_git_identity_mode":"bot","agent_commit_author":"triggerer"}`),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(VCSRepoTokenResponse{
+			Managed:  true,
+			BotLogin: "multica-agent",
+			BotEmail: "multica-agent@multica.ai",
+			CloneURL: "https://code.srdcloud.cn/acme/demo.git",
+		})
+	}))
+	defer server.Close()
+
+	workDir := t.TempDir()
+	cache := &recordingRepoCache{lookupPath: t.TempDir()}
+	d := newTestDaemonForHealth(t, server.URL)
+	d.repoCache = cache
+	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "v1", []RepoData{{URL: repoURL}},
+		json.RawMessage(`{"agent_git_identity_mode":"bot","agent_commit_author":"triggerer"}`))
+	d.registerActiveRepoCheckoutTask("mat_triggerer_fallback", activeRepoCheckoutTask{
+		WorkspaceID:          "ws-1",
+		TaskID:               "task-1",
+		AgentName:            "Emacs",
+		WorkDir:              workDir,
+		RuntimeOwnerID:       "owner-1",
+		InitiatorID:          "other-user-2",
+		InitiatorName:        "Alice",
+		InitiatorGitName:     "Alice",
+		InitiatorGitEmail:    "editable@example.com",
+		AgentGitIdentityMode: "bot",
+		AgentCommitAuthor:    "triggerer",
+	})
+
+	payload, _ := json.Marshal(repoCheckoutRequest{
+		URL:         repoURL,
+		WorkspaceID: "ws-1",
+		TaskID:      "task-1",
+		WorkDir:     workDir,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer mat_triggerer_fallback")
+	rec := httptest.NewRecorder()
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	gid := cache.params[0].GitIdentity
+	if gid.AuthorName != "Emacs (Multica)" || gid.AuthorEmail != "multica-agent@multica.ai" ||
+		gid.CommitterName != "multica-agent" || gid.CommitterEmail != "multica-agent@multica.ai" {
+		t.Fatalf("expected bot author/committer fallback, got: %+v", gid)
+	}
+	if gid.CoAuthorTrailer != "Co-authored-by: Alice <editable@example.com>" {
+		t.Fatalf("unexpected trailer: %q", gid.CoAuthorTrailer)
+	}
+}

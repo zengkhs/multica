@@ -2240,7 +2240,15 @@
       "upgrade_description": "Unify local and cloud Git identity under multica[bot] to avoid attribution drift on shared runtimes. You can switch back anytime.",
       "upgrade_action": "Switch now",
       "toast_updated": "Agent Git identity mode updated",
-      "toast_failed": "Failed to update agent Git identity mode"
+      "toast_failed": "Failed to update agent Git identity mode",
+      "commit_author_title": "Commit author",
+      "commit_author_description": "Who owns the commit author and committer fields in Managed Bot mode. Push credentials and isolation are unchanged.",
+      "commit_author_agent_label": "Agent",
+      "commit_author_agent_description": "Commits are authored and committed as the agent, and the requesting person is credited through a Co-authored-by trailer.",
+      "commit_author_triggerer_label": "Requesting person (default)",
+      "commit_author_triggerer_description": "Commits are authored and committed as the person who requested the run, using the email of their linked GitHub or self-hosted Git account — never a profile field they can edit; pushes still use the managed bot credentials. Runs with no requesting person (unattended autopilots) or no linked platform account keep the agent identity. Switch to Agent if you want commits attributed to the agent instead.",
+      "commit_author_toast_updated": "Commit author attribution updated",
+      "commit_author_toast_failed": "Failed to update commit author attribution"
     },
     "apps_pointer_text": "Looking for Gmail, Linear, or Notion? External apps live on Connected apps.",
     "apps_pointer_action": "Open apps"

@@ -112,8 +112,9 @@ func buildSessionContextSnapshot(task Task, ghAuthMode ...execenv.GitHubCLIAuthM
 	if len(ghAuthMode) > 0 {
 		mode = ghAuthMode[0]
 	}
-	gitIdentity := execenv.BuildGitIdentityBlockWithAuth(
+	gitIdentity := execenv.BuildGitIdentityBlockWithCommitAuthor(
 		task.AgentGitIdentityMode,
+		task.AgentCommitAuthor,
 		agentName,
 		task.InitiatorName,
 		task.InitiatorGitHubLogin,

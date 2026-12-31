@@ -14,6 +14,7 @@ describe("deriveGitHubSettings", () => {
       coAuthor: true,
       autoLinkPRs: true,
       agentGitIdentityMode: "host",
+      agentCommitAuthor: "triggerer",
     });
   });
 
@@ -24,6 +25,7 @@ describe("deriveGitHubSettings", () => {
       coAuthor: true,
       autoLinkPRs: true,
       agentGitIdentityMode: "host",
+      agentCommitAuthor: "triggerer",
     });
   });
 
@@ -44,6 +46,7 @@ describe("deriveGitHubSettings", () => {
       coAuthor: false,
       autoLinkPRs: true,
       agentGitIdentityMode: "host",
+      agentCommitAuthor: "triggerer",
     });
   });
 
@@ -88,6 +91,13 @@ describe("deriveGitHubSettings", () => {
     expect(deriveGitHubSettings(ws({ agent_git_identity_mode: "host" })).agentGitIdentityMode).toBe("host");
     expect(deriveGitHubSettings(ws({ agent_git_identity_mode: "unknown" })).agentGitIdentityMode).toBe("host");
     expect(deriveGitHubSettings(ws({})).agentGitIdentityMode).toBe("host");
+  });
+
+  it("derives agentCommitAuthor with triggerer as the default", () => {
+    expect(deriveGitHubSettings(ws({ agent_commit_author: "triggerer" })).agentCommitAuthor).toBe("triggerer");
+    expect(deriveGitHubSettings(ws({ agent_commit_author: "agent" })).agentCommitAuthor).toBe("agent");
+    expect(deriveGitHubSettings(ws({ agent_commit_author: "unknown" })).agentCommitAuthor).toBe("triggerer");
+    expect(deriveGitHubSettings(ws({})).agentCommitAuthor).toBe("triggerer");
   });
 });
 

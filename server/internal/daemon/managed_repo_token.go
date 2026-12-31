@@ -51,27 +51,46 @@ func (t *managedRepoToken) failure() error {
 }
 
 // managedCacheRemoteAuth lets the repo cache authenticate its clone and fetch
-// of the repository a checkout requested with the workspace GitHub App token.
-// Other repositories the same sync touches, non-GitHub remotes, and
-// repositories the App does not manage keep using host credentials.
+// of the repository a checkout requested. GitHub remotes use the workspace
+// GitHub App installation token; other hosts (研发云 and other VCS connections)
+// use the workspace's stored VCS connection credential via IssueVCSRepoToken.
+// Other repositories the same sync touches, and repositories not covered by a
+// managed connection, keep using host credentials.
 //
 // The mode is read when the cache asks, which is after ensureRepoReady has
 // refreshed the workspace settings, so a just-switched mode applies here too.
 func (d *Daemon) managedCacheRemoteAuth(token *managedRepoToken, task activeRepoCheckoutTask, requestedURL string) repocache.RemoteAuthFunc {
 	workspaceID := task.WorkspaceID
 	return func(ctx context.Context, remoteURL string) (string, string, bool) {
-		if !isManagedGitHubRemote(remoteURL) || d.checkoutConfiguredGitIdentityMode(task) != "bot" {
+		if d.checkoutConfiguredGitIdentityMode(task) != "bot" {
 			return "", "", false
 		}
 		registeredURL := d.resolveWorkspaceRepoURL(workspaceID, requestedURL)
 		if registeredURL == "" || d.resolveWorkspaceRepoURL(workspaceID, remoteURL) != registeredURL {
 			return "", "", false
 		}
-		resp, err := token.get(ctx, registeredURL)
+		if isManagedGitHubRemote(remoteURL) {
+			if token == nil {
+				return "", "", false
+			}
+			resp, err := token.get(ctx, registeredURL)
+			if err != nil || resp == nil || !resp.Managed || resp.Token == "" {
+				return "", "", false
+			}
+			return "x-access-token", resp.Token, true
+		}
+		if d.client == nil {
+			return "", "", false
+		}
+		resp, err := d.client.IssueVCSRepoToken(ctx, workspaceID, remoteURL)
 		if err != nil || resp == nil || !resp.Managed || resp.Token == "" {
 			return "", "", false
 		}
-		return "x-access-token", resp.Token, true
+		username := strings.TrimSpace(resp.Username)
+		if username == "" {
+			username = "oauth2"
+		}
+		return username, resp.Token, true
 	}
 }
 

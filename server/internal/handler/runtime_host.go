@@ -2100,6 +2100,17 @@ func (h *Handler) BootstrapRuntimeHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "bootstrap secret invalid, expired or already consumed")
 		return
 	}
+	// A newly bootstrapped container starts with an empty CLI config
+	// filesystem. Reset the user-level applied_version so the first heartbeat
+	// replays the saved selection (models / MCPs / custom providers) into this
+	// host instead of assuming the previous container still has it.
+	if _, err := tx.Exec(ctx, `
+		UPDATE runtime_host_cli_config
+		SET applied_version = 0, applied_at = NULL, last_error = ''
+		WHERE user_id = $1`, userID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reset CLI config apply state")
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, "bootstrap commit failed")
 		return

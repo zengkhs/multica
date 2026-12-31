@@ -2222,7 +2222,15 @@
       "upgrade_description": "在本机与云端统一由 multica[bot] 执行推送与 PR，避免共享节点跨人触发时署名与凭证归属错位，随时可切回。",
       "upgrade_action": "一键切换",
       "toast_updated": "已更新智能体 Git 身份模式",
-      "toast_failed": "更新智能体 Git 身份模式失败"
+      "toast_failed": "更新智能体 Git 身份模式失败",
+      "commit_author_title": "提交作者归属",
+      "commit_author_description": "托管 Bot 模式下，提交作者与提交者字段归谁。推送凭证与隔离策略始终不变。",
+      "commit_author_agent_label": "智能体",
+      "commit_author_agent_description": "提交作者与提交者为智能体，发起人通过 Co-authored-by 归属。",
+      "commit_author_triggerer_label": "发起人（默认）",
+      "commit_author_triggerer_description": "提交作者与提交者为触发本次运行的人，使用其已绑定的 GitHub 或研发云平台账号邮箱，不使用个人资料里可自行修改的字段；推送仍使用托管 Bot 凭据。没有发起人的运行（无人值守的自动驾驶）或发起人未绑定平台账号时，仍由智能体署名。如需改由智能体署名，可切换到智能体。",
+      "commit_author_toast_updated": "已更新提交作者归属",
+      "commit_author_toast_failed": "更新提交作者归属失败"
     },
     "apps_pointer_text": "需要连接 Gmail、Linear、Notion 等外部应用？请在应用连接页管理。",
     "apps_pointer_action": "前往应用连接"

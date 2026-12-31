@@ -229,6 +229,17 @@ type Task struct {
 	AgentGitIdentityMode string `json:"agent_git_identity_mode,omitempty"`
 	GitHubBotName        string `json:"github_bot_name,omitempty"`
 	GitHubBotEmail       string `json:"github_bot_email,omitempty"`
+	// Commit author attribution (agent_commit_author). AgentCommitAuthor is
+	// "agent" (default, absent on older servers) or "triggerer". The
+	// CommitAuthor* pairs carry the authorizing human's platform-verified
+	// identity, resolved by the server and never from the editable profile
+	// fields; an empty pair means no platform account is bound for that host
+	// and the bot author is kept.
+	AgentCommitAuthor       string `json:"agent_commit_author,omitempty"`
+	CommitAuthorName        string `json:"commit_author_name,omitempty"`
+	CommitAuthorEmail       string `json:"commit_author_email,omitempty"`
+	CommitAuthorGitHubName  string `json:"commit_author_github_name,omitempty"`
+	CommitAuthorGitHubEmail string `json:"commit_author_github_email,omitempty"`
 	// AuthToken is the task-scoped credential the server mints at claim time.
 	// The daemon injects it into the spawned agent as MULTICA_TOKEN so the
 	// agent never sees the daemon's own (often workspace-owner) credential.
