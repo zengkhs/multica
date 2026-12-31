@@ -67,6 +67,16 @@ func (h *Handler) srdcloudAPI() *srdcloud.Client {
 	return srdcloud.FromEnv()
 }
 
+// srdcloudMCP returns the 研发云 MCP client used for project and repository
+// browsing. Tests override Handler.SrdcloudMCP; production builds one from
+// CODEFREE_SIGNING_SECRET / RDCLOUD_CLIENT_ID / RDCLOUD_MCP_API_URL.
+func (h *Handler) srdcloudMCP() *srdcloud.MCPClient {
+	if h.SrdcloudMCP != nil {
+		return h.SrdcloudMCP
+	}
+	return srdcloud.MCPFromEnv()
+}
+
 // loadRdcloudConnection resolves {connectionId} inside workspace {id} and
 // rejects anything that is not an 研发云 connection. It writes the error
 // response itself and reports ok=false on failure.
@@ -233,6 +243,29 @@ func cachedActiveRdcloudProjects(ctx context.Context, client *srdcloud.Client) (
 	return active, nil
 }
 
+// rdcloudMCPProjects lists the acting user's projects through the 用户中心 MCP
+// tool `list_projects`, caching the successful result briefly per user so the
+// picker and repository lookup share one call. Errors are never cached.
+func rdcloudMCPProjects(ctx context.Context, mcp *srdcloud.MCPClient, cred *rdcloudCredential) ([]srdcloud.MCPProject, error) {
+	if mcp == nil || !mcp.Enabled() {
+		return nil, srdcloud.ErrDisabled
+	}
+	key := "mcp_projects:" + cred.RdcloudUserID
+	if cached, ok := rdcloudBrowseCache.get(key); ok {
+		if projects, ok := cached.([]srdcloud.MCPProject); ok {
+			return projects, nil
+		}
+	}
+	projects, err := withRdcloudRetry(ctx, func() ([]srdcloud.MCPProject, error) {
+		return mcp.ListMCPProjects(ctx, cred.AccessToken, cred.RdcloudUserID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	rdcloudBrowseCache.set(key, projects, rdcloudProjectsCacheTTL)
+	return projects, nil
+}
+
 // rdcloudProjectTreeIDs returns root followed by all active descendant
 // project IDs in the catalog, in a stable breadth-first order. Cycles in the
 // upstream parent links are ignored.
@@ -278,6 +311,31 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := h.srdcloudAPI()
+	if mcp := h.srdcloudMCP(); mcp.Enabled() {
+		mcpProjects, err := rdcloudMCPProjects(r.Context(), mcp, cred)
+		if err != nil {
+			writeRdcloudAPIError(w, "list 研发云 projects", err)
+			return
+		}
+		active, activeErr := cachedActiveRdcloudProjects(r.Context(), client)
+		if activeErr != nil {
+			writeRdcloudAPIError(w, "list active 研发云 projects", activeErr)
+			return
+		}
+		projects := make([]srdcloud.Project, 0, len(mcpProjects))
+		for _, p := range mcpProjects {
+			projects = append(projects, srdcloud.Project{
+				ID:          p.ProjectID,
+				Name:        p.ProjectName,
+				DisplayName: p.ProjectDisplayName,
+				CompanyName: p.CompanyName,
+			})
+		}
+		out := buildRdcloudProjectResponse(projects, active)
+		rdcloudBrowseCache.set(cacheKey, out, rdcloudProjectsCacheTTL)
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
 	account, err := withRdcloudRetry(r.Context(), func() (string, error) {
 		return client.ResolveUserAccount(r.Context(), cred.RdcloudUserID)
 	})
@@ -428,6 +486,76 @@ func rdcloudCollectProjectTreeRepositories(ctx context.Context, client *srdcloud
 	return out, nil
 }
 
+// rdcloudRepoProjectName extracts the project identifier from a repository
+// full name (zhcszyb/zj-fhyyy/lbm -> zhcszyb/zj-fhyyy).
+func rdcloudRepoProjectName(fullName string) string {
+	full := strings.Trim(strings.TrimSpace(fullName), "/")
+	idx := strings.LastIndex(full, "/")
+	if idx <= 0 {
+		return ""
+	}
+	return full[:idx]
+}
+
+// listRdcloudRepositoriesViaMCP serves one page of repositories through the
+// 代码库 MCP tool repository_list. isParentProj=1 makes the upstream return all
+// sub-project repositories of a selected project set in a single call. It
+// reports handled=false when the selected project is not present in the user's
+// MCP project list, so the caller can fall back to the capability-open path.
+func (h *Handler) listRdcloudRepositoriesViaMCP(w http.ResponseWriter, r *http.Request, mcp *srdcloud.MCPClient, cred *rdcloudCredential, projectID string, page, size int, search, cacheKey string) bool {
+	projects, err := rdcloudMCPProjects(r.Context(), mcp, cred)
+	if err != nil {
+		writeRdcloudAPIError(w, "list 研发云 repositories", err)
+		return true
+	}
+	var selected *srdcloud.MCPProject
+	for i := range projects {
+		if projects[i].ProjectID == projectID {
+			selected = &projects[i]
+			break
+		}
+	}
+	if selected == nil || strings.TrimSpace(selected.ProjectName) == "" {
+		return false
+	}
+	result, err := withRdcloudRetry(r.Context(), func() (srdcloud.MCPRepositoryPage, error) {
+		return mcp.ListMCPRepositories(r.Context(), cred.AccessToken, cred.RdcloudUserID, selected.ProjectName, page, size, search)
+	})
+	if err != nil {
+		writeRdcloudAPIError(w, "list 研发云 repositories", err)
+		return true
+	}
+	byName := make(map[string]srdcloud.MCPProject, len(projects))
+	for _, p := range projects {
+		byName[p.ProjectName] = p
+	}
+	out := rdcloudRepositoryListResponse{
+		Repositories: make([]rdcloudRepositoryResponse, 0, len(result.Items)),
+		Total:        result.Total,
+		Page:         result.Page,
+		PageCount:    result.PageCount,
+	}
+	for _, repo := range result.Items {
+		proj := byName[rdcloudRepoProjectName(repo.FullName)]
+		var pid int64
+		if proj.ProjectID != "" {
+			pid, _ = strconv.ParseInt(proj.ProjectID, 10, 64)
+		}
+		out.Repositories = append(out.Repositories, rdcloudRepositoryResponse{
+			ID:          repo.ID,
+			FullName:    repo.FullName,
+			Name:        repo.Name,
+			DisplayName: repo.DisplayName,
+			ProjectID:   pid,
+			ProjectName: proj.ProjectDisplayName,
+			CloneURL:    mcp.RepoCloneURL(repo.FullName),
+		})
+	}
+	rdcloudBrowseCache.set(cacheKey, out, rdcloudRepositoriesCacheTTL)
+	writeJSON(w, http.StatusOK, out)
+	return true
+}
+
 // ListRdcloudRepositories (GET /workspaces/{id}/vcs/connections/{connectionId}/rdcloud/repositories?project_id=)
 // lists the repositories of one 研发云 project that the signed-in user is
 // authorized to access, with the clone URL the repository picker adds to the
@@ -456,6 +584,11 @@ func (h *Handler) ListRdcloudRepositories(w http.ResponseWriter, r *http.Request
 		return
 	}
 	client := h.srdcloudAPI()
+	if mcp := h.srdcloudMCP(); mcp.Enabled() {
+		if h.listRdcloudRepositoriesViaMCP(w, r, mcp, cred, projectID, page, size, search, cacheKey) {
+			return
+		}
+	}
 	active, activeErr := cachedActiveRdcloudProjects(r.Context(), client)
 	projectIDs := []string{projectID}
 	if activeErr == nil && len(active) > 0 {

@@ -504,6 +504,10 @@ type Handler struct {
 	// srdcloud.FromEnv() (SRDCLOUD_ACCOUNT / SRDCLOUD_SECRET / SRDCLOUD_BASE_URL);
 	// tests override it.
 	SrdcloudAPI *srdcloud.Client
+	// SrdcloudMCP calls 研发云 MCP tools (用户中心 list_projects, 代码库
+	// repository_list) with the signed-in user's cfToken for project/repository
+	// browsing. Nil falls back to srdcloud.MCPFromEnv(); tests override it.
+	SrdcloudMCP *srdcloud.MCPClient
 	// RdcloudSecretBox seals the srdcloud SSO provider tokens stored in
 	// rdcloud_identity at rest. Nil when MULTICA_RDCLOUD_SECRET_KEY is unset;
 	// login then skips token persistence rather than storing plaintext.

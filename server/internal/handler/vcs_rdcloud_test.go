@@ -18,13 +18,37 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
-// withRdcloudBrowsingAPI swaps in a mock capability-open client for one test.
+// withRdcloudBrowsingAPI swaps in a mock capability-open client for one test
+// and disables the MCP client so the REST fallback path is exercised
+// deterministically regardless of ambient environment variables.
 func withRdcloudBrowsingAPI(t *testing.T, srvURL string) {
 	t.Helper()
 	rdcloudBrowseCache.clear()
 	prev := testHandler.SrdcloudAPI
+	prevMCP := testHandler.SrdcloudMCP
+	testHandler.SrdcloudAPI = srdcloud.NewClient(srdcloud.Config{BaseURL: srvURL, Account: "acct", Secret: "sec"})
+	testHandler.SrdcloudMCP = srdcloud.NewMCPClient(srdcloud.MCPConfig{URL: srvURL, ClientID: "off"})
+	t.Cleanup(func() {
+		testHandler.SrdcloudAPI = prev
+		testHandler.SrdcloudMCP = prevMCP
+		rdcloudBrowseCache.clear()
+	})
+}
+
+// withRdcloudMCP swaps in an MCP client pointing at the given mock server.
+func withRdcloudMCP(t *testing.T, srvURL string) {
+	t.Helper()
+	rdcloudBrowseCache.clear()
+	prevMCP := testHandler.SrdcloudMCP
+	prev := testHandler.SrdcloudAPI
+	testHandler.SrdcloudMCP = srdcloud.NewMCPClient(srdcloud.MCPConfig{
+		URL:           srvURL,
+		SigningSecret: base64.StdEncoding.EncodeToString([]byte("test-key")),
+		ClientID:      "app-1",
+	})
 	testHandler.SrdcloudAPI = srdcloud.NewClient(srdcloud.Config{BaseURL: srvURL, Account: "acct", Secret: "sec"})
 	t.Cleanup(func() {
+		testHandler.SrdcloudMCP = prevMCP
 		testHandler.SrdcloudAPI = prev
 		rdcloudBrowseCache.clear()
 	})
@@ -549,6 +573,171 @@ func TestListRdcloudRepositories_AggregationSurfacesTransientError(t *testing.T)
 		rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/repositories?project_id=99682"))
 	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "请求太频繁 (apiLimit)") {
 		t.Fatalf("status = %d body = %s, want 502 with upstream message", rec.Code, rec.Body.String())
+	}
+}
+
+func writeRdcloudMCPText(w http.ResponseWriter, inner string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":"+
+		mustJSONString(inner)+"}],\"isError\":false}}\n\n")
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestListRdcloudRepositories_UsesMCPRepositoryList(t *testing.T) {
+	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
+		t.Skip("database not available")
+	}
+	box := rdcloudTestBox(t)
+	withRdcloudSecretBox(t, box)
+	userID := seedRdcloudIdentity(t, box, "browse-mcp-repo@example.com", "98765",
+		"access", "refresh", time.Now().Add(time.Hour).UTC(), time.Now().UTC())
+	ws := dbfx.Workspace(t, "Browse MCP Repo WS", "rdcloud-mcprepo-"+uuid.NewString()[:8])
+	connID := seedRdcloudConnection(t, box, ws)
+
+	var tools []string
+	var restCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			restCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":0,"pageNo":1,"data":[]}`)
+			return
+		}
+		if r.Header.Get("X-Cf-Token") != "access" || r.Header.Get("userId") != "98765" || r.Header.Get("X-Cf-Signature") == "" {
+			t.Errorf("missing MCP auth headers: %v", r.Header)
+		}
+		var rpc struct {
+			Method string `json:"method"`
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+			t.Errorf("decode rpc: %v", err)
+		}
+		tools = append(tools, rpc.Params.Name)
+		switch rpc.Params.Name {
+		case "list_projects":
+			if r.Header.Get("mcpId") != "1036" {
+				t.Errorf("list_projects mcpId = %q", r.Header.Get("mcpId"))
+			}
+			writeRdcloudMCPText(w, `{"projects":[
+				{"projectId":"99682","projectName":"zhcszyb","projectDisplayName":"智慧城市事业部项目集","companyName":"智慧城市事业部"},
+				{"projectId":"99875","projectName":"zhcszyb/zj-fhyyy","projectDisplayName":"住建-泛行业应用","companyName":"智慧城市事业部"}
+			]}`)
+		case "repository_list":
+			if r.Header.Get("mcpId") != "21" {
+				t.Errorf("repository_list mcpId = %q", r.Header.Get("mcpId"))
+			}
+			if rpc.Params.Arguments["projName"] != "zhcszyb" || rpc.Params.Arguments["isParentProj"] != float64(1) ||
+				rpc.Params.Arguments["repositoryName"] != "es" {
+				t.Errorf("repository_list args = %v", rpc.Params.Arguments)
+			}
+			writeRdcloudMCPText(w, `{"code":0,"msg":"成功","data":{"dataList":[
+				{"repoId":476745,"repositoryDisplayName":"es-sync","repositoryName":"es-sync","repoFullName":"zhcszyb/es-sync"},
+				{"repoId":467744,"repositoryDisplayName":"lbm-es","repositoryName":"lbm-es","repoFullName":"zhcszyb/zj-fhyyy/lbm-es"}
+			],"dataCount":2,"pageNum":1,"pageCount":1}}`)
+		default:
+			t.Errorf("unexpected MCP tool %q", rpc.Params.Name)
+		}
+	}))
+	defer srv.Close()
+	withRdcloudMCP(t, srv.URL)
+
+	rec := httptest.NewRecorder()
+	testHandler.ListRdcloudRepositories(rec,
+		rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/repositories?project_id=99682&search=es"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var resp rdcloudRepositoryListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Total != 2 || len(resp.Repositories) != 2 {
+		t.Fatalf("repositories = %+v", resp)
+	}
+	if resp.Repositories[0].CloneURL != "https://code.srdcloud.cn/zhcszyb/es-sync.git" ||
+		resp.Repositories[0].ProjectID != 99682 ||
+		resp.Repositories[1].CloneURL != "https://code.srdcloud.cn/zhcszyb/zj-fhyyy/lbm-es.git" ||
+		resp.Repositories[1].ProjectID != 99875 ||
+		resp.Repositories[1].ProjectName != "住建-泛行业应用" {
+		t.Errorf("repositories = %+v", resp.Repositories)
+	}
+	if react := []string{"list_projects", "repository_list"}; !reflect.DeepEqual(tools, react) {
+		t.Errorf("MCP tools = %v, want %v", tools, react)
+	}
+	if restCalls != 0 {
+		t.Errorf("REST fallback calls = %d, want 0", restCalls)
+	}
+}
+
+func TestListRdcloudProjects_UsesMCPListProjects(t *testing.T) {
+	if testHandler == nil || testPool == nil || !rdcloudIdentityTable(t) || !rdcloudLifecycleColumns(t) {
+		t.Skip("database not available")
+	}
+	box := rdcloudTestBox(t)
+	withRdcloudSecretBox(t, box)
+	userID := seedRdcloudIdentity(t, box, "browse-mcp-proj@example.com", "98765",
+		"access", "refresh", time.Now().Add(time.Hour).UTC(), time.Now().UTC())
+	ws := dbfx.Workspace(t, "Browse MCP Proj WS", "rdcloud-mcpproj-"+uuid.NewString()[:8])
+	connID := seedRdcloudConnection(t, box, ws)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if r.Header.Get("mcpId") != "1036" {
+				t.Errorf("mcpId = %q, want 1036", r.Header.Get("mcpId"))
+			}
+			writeRdcloudMCPText(w, `{"projects":[
+				{"projectId":"99682","projectName":"zhcszyb","projectDisplayName":"智慧城市事业部项目集"},
+				{"projectId":"99875","projectName":"zhcszyb/zj-fhyyy","projectDisplayName":"住建-泛行业应用"},
+				{"projectId":"999999","projectName":"closed","projectDisplayName":"已关闭项目"}
+			]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/list-projects-with-subs") {
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":3,"pageNo":1,"data":[
+				{"projectId":"99682","projectName":"zhcszyb","projectDisplayName":"智慧城市事业部项目集","projectStatus":"actived"},
+				{"projectId":"99875","projectName":"zhcszyb/zj-fhyyy","projectDisplayName":"住建-泛行业应用","projectStatus":"actived",
+				 "parentProjectId":"99682","parentProjectDisplayName":"智慧城市事业部项目集"},
+				{"projectId":"999999","projectName":"closed","projectDisplayName":"已关闭项目","projectStatus":"closed"}
+			]}`)
+			return
+		}
+		t.Errorf("unexpected capability-open path %q", r.URL.Path)
+	}))
+	defer srv.Close()
+	withRdcloudMCP(t, srv.URL)
+
+	rec := httptest.NewRecorder()
+	testHandler.ListRdcloudProjects(rec, rdcloudBrowseRequest(userID, ws, connID, "/rdcloud/projects"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var resp rdcloudProjectListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Total != 2 || len(resp.Projects) != 2 {
+		t.Fatalf("projects = %+v", resp)
+	}
+	var child *rdcloudProjectResponse
+	for i := range resp.Projects {
+		if resp.Projects[i].ID == "99875" {
+			child = &resp.Projects[i]
+		}
+		if resp.Projects[i].ID == "999999" {
+			t.Errorf("closed project leaked: %+v", resp.Projects[i])
+		}
+	}
+	if child == nil || child.ParentID != "99682" || child.ParentDisplayName != "智慧城市事业部项目集" {
+		t.Errorf("child = %+v", child)
 	}
 }
 
