@@ -495,8 +495,6 @@ export function CodeTab() {
         </SettingsCard>
       </SettingsSection>
 
-      <RepositoriesSection connection={githubConnection} />
-
       <SettingsSection
         title={t(($) => $.code.agent_git_identity.section_title)}
         description={t(($) => $.code.agent_git_identity.section_description)}
