@@ -44,6 +44,29 @@ import { useT } from "../../i18n";
 const REPOSITORY_PAGE_SIZE = 100;
 const REPOSITORY_SEARCH_DEBOUNCE_MS = 250;
 
+function projectStorageKey(wsId: string, connectionId: string): string {
+  return `multica:rdcloud_picker_project:${wsId}:${connectionId}`;
+}
+
+function readStoredProjectId(key: string): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredProjectId(key: string, projectId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, projectId);
+  } catch {
+    // Storage can be unavailable (private mode / quota); remembering the
+    // selection is best-effort and must never block the picker.
+  }
+}
+
 type ProjectGroup = {
   key: string;
   title: string;
@@ -146,10 +169,16 @@ export function RdcloudRepoPicker({
       .then((resp) => {
         if (cancelled) return;
         setProjects(resp.projects);
-        // Always start from the first project of this connection: keeping the
-        // previous project id would leave the picker showing an id that is not
-        // in the new list (and fetch repositories for a foreign project).
-        setProjectId(resp.projects[0]?.id ?? "");
+        // Restore the last project picked for this connection when it is still
+        // in the list; otherwise start from the first project. Keeping a stale
+        // project id would leave the picker showing an id absent from the new
+        // list (and fetch repositories for a foreign project).
+        const storageKey = projectStorageKey(wsId, connectionId);
+        const stored = readStoredProjectId(storageKey);
+        const remembered = stored && resp.projects.some((project) => project.id === stored);
+        const initialId = remembered ? stored : (resp.projects[0]?.id ?? "");
+        setProjectId(initialId);
+        if (initialId) writeStoredProjectId(storageKey, initialId);
       })
       .catch((e) => {
         if (!cancelled) reportApiError(t(($) => $.vcs.rdcloud_projects_failed), e);
@@ -220,6 +249,7 @@ export function RdcloudRepoPicker({
 
   const selectProject = (id: string) => {
     setProjectId(id);
+    writeStoredProjectId(projectStorageKey(wsId, connectionId), id);
     setProjectSearch("");
     setProjectPickerOpen(false);
   };

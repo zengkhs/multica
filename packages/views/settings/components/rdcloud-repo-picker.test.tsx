@@ -41,6 +41,7 @@ const EXISTING_URL = "https://code.srdcloud.cn/zzzhhw/iotc.git";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
   workspaceRef.current = {
     id: "ws-1",
     name: "Acme",
@@ -149,6 +150,65 @@ describe("RdcloudRepoPicker", () => {
         page_size: 100,
       }),
     );
+  });
+
+  it("remembers the last selected project per connection", async () => {
+    mockListProjects.mockResolvedValue({
+      projects: [
+        { id: "105799", name: "zzzhhw", display_name: "株洲智慧环卫" },
+        { id: "200001", name: "zj", display_name: "住建-泛行业应用" },
+      ],
+      total: 2,
+      page: 1,
+    });
+    const user = userEvent.setup();
+    const first = renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await screen.findByText("zzzhhw/oms-hw");
+
+    await user.click(document.getElementById("rdcloud-project")!);
+    await user.click(await screen.findByRole("option", { name: "住建-泛行业应用" }));
+    await waitFor(() =>
+      expect(mockListRepositories).toHaveBeenLastCalledWith("ws-1", "conn-1", {
+        project_id: "200001",
+        search: "",
+        page: 1,
+        page_size: 100,
+      }),
+    );
+    first.unmount();
+
+    mockListRepositories.mockClear();
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await waitFor(() =>
+      expect(mockListRepositories).toHaveBeenCalledWith("ws-1", "conn-1", {
+        project_id: "200001",
+        search: "",
+        page: 1,
+        page_size: 100,
+      }),
+    );
+  });
+
+  it("falls back to the first project when the remembered one is no longer available", async () => {
+    localStorage.setItem("multica:rdcloud_picker_project:ws-1:conn-1", "gone");
+    renderWithI18n(
+      <RdcloudRepoPicker connectionId="conn-1" open onOpenChange={vi.fn()} />,
+    );
+    await waitFor(() =>
+      expect(mockListRepositories).toHaveBeenCalledWith("ws-1", "conn-1", {
+        project_id: "105799",
+        search: "",
+        page: 1,
+        page_size: 100,
+      }),
+    );
+    expect(
+      localStorage.getItem("multica:rdcloud_picker_project:ws-1:conn-1"),
+    ).toBe("105799");
   });
 
   it("searches within the selected project", async () => {
