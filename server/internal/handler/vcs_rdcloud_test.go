@@ -696,16 +696,17 @@ func TestListRdcloudProjects_UsesMCPListProjects(t *testing.T) {
 			writeRdcloudMCPText(w, `{"projects":[
 				{"projectId":"99682","projectName":"zhcszyb","projectDisplayName":"智慧城市事业部项目集"},
 				{"projectId":"99875","projectName":"zhcszyb/zj-fhyyy","projectDisplayName":"住建-泛行业应用"},
+				{"projectId":"104045","projectName":"SDD-LYYGF","projectDisplayName":"辽阳城市运管服项目"},
 				{"projectId":"999999","projectName":"closed","projectDisplayName":"已关闭项目"}
 			]}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/list-projects-with-subs") {
-			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":3,"pageNo":1,"data":[
-				{"projectId":"99682","projectName":"zhcszyb","projectDisplayName":"智慧城市事业部项目集","projectStatus":"actived"},
-				{"projectId":"99875","projectName":"zhcszyb/zj-fhyyy","projectDisplayName":"住建-泛行业应用","projectStatus":"actived",
-				 "parentProjectId":"99682","parentProjectDisplayName":"智慧城市事业部项目集"},
+			if r.URL.Query().Get("projectStatus") != "closed" {
+				t.Errorf("projectStatus = %q, want closed", r.URL.Query().Get("projectStatus"))
+			}
+			_, _ = io.WriteString(w, `{"code":"0","totalDataCount":1,"pageNo":1,"data":[
 				{"projectId":"999999","projectName":"closed","projectDisplayName":"已关闭项目","projectStatus":"closed"}
 			]}`)
 			return
@@ -724,17 +725,24 @@ func TestListRdcloudProjects_UsesMCPListProjects(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.Total != 2 || len(resp.Projects) != 2 {
+	if resp.Total != 3 || len(resp.Projects) != 3 {
 		t.Fatalf("projects = %+v", resp)
 	}
 	var child *rdcloudProjectResponse
+	seenStandalone := false
 	for i := range resp.Projects {
 		if resp.Projects[i].ID == "99875" {
 			child = &resp.Projects[i]
 		}
+		if resp.Projects[i].ID == "104045" {
+			seenStandalone = true
+		}
 		if resp.Projects[i].ID == "999999" {
 			t.Errorf("closed project leaked: %+v", resp.Projects[i])
 		}
+	}
+	if !seenStandalone {
+		t.Errorf("project outside the external catalog was dropped: %+v", resp.Projects)
 	}
 	if child == nil || child.ParentID != "99682" || child.ParentDisplayName != "智慧城市事业部项目集" {
 		t.Errorf("child = %+v", child)

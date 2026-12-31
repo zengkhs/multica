@@ -160,6 +160,7 @@ const rdcloudActiveProjectsPageSize = 50
 const rdcloudActiveProjectsMaxPages = 100
 const rdcloudMaxTransientAttempts = 3
 const rdcloudActiveCatalogCacheKey = "active_catalog"
+const rdcloudClosedCatalogCacheKey = "closed_catalog"
 const (
 	rdcloudRepositoryAggregatePageSize    = 100
 	rdcloudRepositoryAggregateMaxPages    = 20
@@ -202,27 +203,31 @@ func withRdcloudRetry[T any](ctx context.Context, fn func() (T, error)) (T, erro
 	return zero, err
 }
 
-// activeRdcloudProjects walks the capability-open active-project catalog
-// (list-projects-with-subs) to obtain status and parent/child metadata. It is
-// used only to annotate and filter the acting user's own membership, never to
-// widen visibility.
+// activeRdcloudProjects walks the capability-open project catalog
+// (list-projects-with-subs) for one status. It only covers the external
+// account's organization scope, so it is used to detect closed projects rather
+// than to decide what the signed-in user may see.
 func activeRdcloudProjects(ctx context.Context, client *srdcloud.Client) (map[string]srdcloud.Project, error) {
-	active := make(map[string]srdcloud.Project)
+	return rdcloudProjectCatalog(ctx, client, "actived")
+}
+
+func rdcloudProjectCatalog(ctx context.Context, client *srdcloud.Client, status string) (map[string]srdcloud.Project, error) {
+	projects := make(map[string]srdcloud.Project)
 	for page := 1; page <= rdcloudActiveProjectsMaxPages; page++ {
 		result, err := withRdcloudRetry(ctx, func() (srdcloud.ProjectPage, error) {
-			return client.ListActiveProjectsWithSubs(ctx, "", "actived", page, rdcloudActiveProjectsPageSize)
+			return client.ListActiveProjectsWithSubs(ctx, "", status, page, rdcloudActiveProjectsPageSize)
 		})
 		if err != nil {
 			return nil, err
 		}
 		for _, p := range result.Items {
-			active[p.ID] = p
+			projects[p.ID] = p
 		}
 		if len(result.Items) == 0 || page*rdcloudActiveProjectsPageSize >= result.Total {
 			break
 		}
 	}
-	return active, nil
+	return projects, nil
 }
 
 // cachedActiveRdcloudProjects caches the capability-open active-project
@@ -241,6 +246,24 @@ func cachedActiveRdcloudProjects(ctx context.Context, client *srdcloud.Client) (
 	}
 	rdcloudBrowseCache.set(rdcloudActiveCatalogCacheKey, active, rdcloudActiveCatalogTTL)
 	return active, nil
+}
+
+// cachedClosedRdcloudProjects caches the capability-open closed-project
+// catalog across users. It is only a blacklist of known closed projects: the
+// catalog covers the external account's organization scope, so projects absent
+// from it are kept rather than dropped. Errors are never cached.
+func cachedClosedRdcloudProjects(ctx context.Context, client *srdcloud.Client) (map[string]srdcloud.Project, error) {
+	if cached, ok := rdcloudBrowseCache.get(rdcloudClosedCatalogCacheKey); ok {
+		if closed, ok := cached.(map[string]srdcloud.Project); ok {
+			return closed, nil
+		}
+	}
+	closed, err := rdcloudProjectCatalog(ctx, client, "closed")
+	if err != nil {
+		return nil, err
+	}
+	rdcloudBrowseCache.set(rdcloudClosedCatalogCacheKey, closed, rdcloudActiveCatalogTTL)
+	return closed, nil
 }
 
 // rdcloudMCPProjects lists the acting user's projects through the 用户中心 MCP
@@ -317,21 +340,15 @@ func (h *Handler) ListRdcloudProjects(w http.ResponseWriter, r *http.Request) {
 			writeRdcloudAPIError(w, "list 研发云 projects", err)
 			return
 		}
-		active, activeErr := cachedActiveRdcloudProjects(r.Context(), client)
-		if activeErr != nil {
-			writeRdcloudAPIError(w, "list active 研发云 projects", activeErr)
-			return
+		closed, closedErr := cachedClosedRdcloudProjects(r.Context(), client)
+		if closedErr != nil {
+			// The closed catalog only covers the external account's org
+			// scope; without it we still honor the user's own project
+			// permissions instead of hiding every project outside that scope.
+			slog.Warn("rdcloud: closed project catalog unavailable; listing user projects without closed filtering", "err", closedErr)
+			closed = nil
 		}
-		projects := make([]srdcloud.Project, 0, len(mcpProjects))
-		for _, p := range mcpProjects {
-			projects = append(projects, srdcloud.Project{
-				ID:          p.ProjectID,
-				Name:        p.ProjectName,
-				DisplayName: p.ProjectDisplayName,
-				CompanyName: p.CompanyName,
-			})
-		}
-		out := buildRdcloudProjectResponse(projects, active)
+		out := buildRdcloudMCPProjectResponse(mcpProjects, closed)
 		rdcloudBrowseCache.set(cacheKey, out, rdcloudProjectsCacheTTL)
 		writeJSON(w, http.StatusOK, out)
 		return
@@ -393,6 +410,64 @@ func buildRdcloudProjectResponse(projects []srdcloud.Project, active map[string]
 			ParentID:          p.ParentID,
 			ParentDisplayName: p.ParentDisplayName,
 			Status:            p.Status,
+		})
+	}
+	sort.Slice(out.Projects, func(i, j int) bool {
+		a, b := out.Projects[i], out.Projects[j]
+		if a.ParentDisplayName != b.ParentDisplayName {
+			return a.ParentDisplayName < b.ParentDisplayName
+		}
+		if a.DisplayName != b.DisplayName {
+			return a.DisplayName < b.DisplayName
+		}
+		return a.ID < b.ID
+	})
+	out.Total = len(out.Projects)
+	return out
+}
+
+// buildRdcloudMCPProjectResponse turns the signed-in user's MCP project list
+// into the picker response. MCP list_projects is scoped to the user's own
+// permissions, so every project is kept except those present in the
+// capability-open closed-project blacklist. Parent links are derived from the
+// hierarchical project identifier (zhcszyb/zj-fhyyy -> zhcszyb) when the parent
+// is also in the user's project list.
+func buildRdcloudMCPProjectResponse(projects []srdcloud.MCPProject, closed map[string]srdcloud.Project) rdcloudProjectListResponse {
+	kept := make([]srdcloud.MCPProject, 0, len(projects))
+	byName := make(map[string]srdcloud.MCPProject, len(projects))
+	for _, p := range projects {
+		if p.ProjectID == "" {
+			continue
+		}
+		if _, isClosed := closed[p.ProjectID]; isClosed {
+			continue
+		}
+		kept = append(kept, p)
+		if p.ProjectName != "" {
+			byName[p.ProjectName] = p
+		}
+	}
+	out := rdcloudProjectListResponse{
+		Projects: make([]rdcloudProjectResponse, 0, len(kept)),
+		Page:     1,
+	}
+	for _, p := range kept {
+		parentID := ""
+		parentDisplayName := ""
+		if idx := strings.LastIndex(p.ProjectName, "/"); idx > 0 {
+			if parent, ok := byName[p.ProjectName[:idx]]; ok && parent.ProjectID != p.ProjectID {
+				parentID = parent.ProjectID
+				parentDisplayName = parent.ProjectDisplayName
+			}
+		}
+		out.Projects = append(out.Projects, rdcloudProjectResponse{
+			ID:                p.ProjectID,
+			Name:              p.ProjectName,
+			DisplayName:       p.ProjectDisplayName,
+			CompanyName:       p.CompanyName,
+			ParentID:          parentID,
+			ParentDisplayName: parentDisplayName,
+			Status:            "actived",
 		})
 	}
 	sort.Slice(out.Projects, func(i, j int) bool {
