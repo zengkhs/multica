@@ -444,7 +444,7 @@ export const ListVCSConnectionsResponseSchema = z.object({
   connections: lenientArray(z.object({
     id: z.string(),
     workspace_id: z.string(),
-    provider: z.enum(["forgejo", "gitea", "gitlab"]),
+    provider: z.enum(["forgejo", "gitea", "gitlab", "rdcloud"]),
     instance_url: z.string(),
     account_login: z.string(),
     webhook_url: z.string().default(""),

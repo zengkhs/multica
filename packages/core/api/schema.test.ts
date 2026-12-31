@@ -55,6 +55,20 @@ describe("ApiClient schema fallback", () => {
       expect(response.connections[0]).toMatchObject({ ...connection, repository_browse_configured: false });
     });
 
+    it("keeps 研发云 (rdcloud) connections visible", async () => {
+      const connection = {
+        id: "conn", workspace_id: "ws", provider: "rdcloud", instance_url: "https://code.srdcloud.cn",
+        account_login: "rdcloud", webhook_url: "", webhook_path: "/hook", created_at: "2026-11-17T00:00:00Z",
+      };
+      stubFetchJson({
+        connections: [connection],
+        configured: true, can_manage: true,
+      });
+      const response = await new ApiClient("https://api.example.test").listVCSConnections("ws");
+      expect(response.connections).toHaveLength(1);
+      expect(response.connections[0]).toMatchObject({ ...connection, repository_browse_configured: false });
+    });
+
     it("requests a page from the selected connection and tolerates missing fields", async () => {
       const client = new ApiClient("https://api.example.test");
       const repo = { id: 7, full_name: "org/api", clone_url: "https://git.example.test/org/api.git", private: true, archived: false };
