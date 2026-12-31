@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -377,6 +378,18 @@ func (h *Handler) mirrorVCSPullRequest(ctx context.Context, conn db.VcsConnectio
 		"pull_request":     resp,
 		"linked_issue_ids": linkedIssueIDs,
 	})
+}
+
+// rdcloudFallbackMRURL builds a best-effort browser URL when a 研发云 event
+// carries no link of its own. The platform's open API exposes no merge request
+// URL field, so this follows the code-host layout; a payload that carries a
+// url/webUrl always wins.
+func rdcloudFallbackMRURL(instanceURL string, ev vcs.PullRequestEvent) string {
+	base := strings.TrimRight(strings.TrimSpace(instanceURL), "/")
+	if base == "" || ev.RepoOwner == "" || ev.RepoName == "" || ev.Number == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%s/merge_requests/%d", base, ev.RepoOwner, ev.RepoName, ev.Number)
 }
 
 func (h *Handler) mirrorVCSCIStatus(ctx context.Context, conn db.VcsConnection, ev vcs.CIStatusEvent) {

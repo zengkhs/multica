@@ -41,15 +41,7 @@ type VCSConnectionResponse struct {
 	WebhookURL  string `json:"webhook_url"`
 	WebhookPath string `json:"webhook_path"`
 	CreatedAt   string `json:"created_at"`
-	ID                         string `json:"id"`
-	WorkspaceID                string `json:"workspace_id"`
-	Provider                   string `json:"provider"`
-	InstanceURL                string `json:"instance_url"`
-	AccountLogin               string `json:"account_login"`
-	WebhookURL                 string `json:"webhook_url"`
-	WebhookPath                string `json:"webhook_path"`
-	CreatedAt                  string `json:"created_at"`
-	RepositoryBrowseConfigured bool   `json:"repository_browse_configured,omitempty"`
+	RepositoryBrowseConfigured bool `json:"repository_browse_configured,omitempty"`
 }
 
 // VCSConnectResponse embeds the stored connection plus the one-time plaintext

@@ -11,6 +11,7 @@ import {
   FolderGit2,
   HardDrive,
   Keyboard,
+  KeyRound,
   MessagesSquare,
   Mic,
   Palette,

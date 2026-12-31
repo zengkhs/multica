@@ -423,7 +423,7 @@ func TestRdcloudLoginActionableErrorMapping(t *testing.T) {
 		wantCode  string
 		wantError string
 	}{
-		{"account disabled", auth.ErrTemporarilyDisabledUser, "account_disabled", auth.TemporarilyDisabledUserError},
+		{"account disabled", auth.ErrAccountSuspended, "account_disabled", auth.AccountSuspendedError},
 		{"signup prohibited", ErrSignupProhibited, "signup_prohibited", ErrSignupProhibited.Error()},
 		{"email not allowed", ErrEmailNotAllowed, "email_not_allowed", ErrEmailNotAllowed.Error()},
 		{"wrapped signup restriction", fmt.Errorf("signup: %w", ErrEmailNotAllowed), "email_not_allowed", ErrEmailNotAllowed.Error()},

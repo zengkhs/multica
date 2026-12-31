@@ -1974,6 +1974,8 @@ export class ApiClient {
   /** Revoke only the caller's external virtual key (runtime host key is untouched). */
   async revokeExternalModelAPI(): Promise<ExternalModelAPIResponse> {
     return this.fetch("/api/rdcloud/external-model-api", { method: "DELETE" });
+  }
+
   /**
    * The second step of sign-in, for an account with two-step verification on
    * (MUL-11964). `challenge` comes from the 403 `two_factor_required` that

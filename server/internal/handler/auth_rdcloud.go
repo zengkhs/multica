@@ -458,8 +458,8 @@ func (h *Handler) bridgeRdcloudCfToken(ctx context.Context, cfTokenURL, accessTo
 
 func writeRdcloudLoginActionableError(w http.ResponseWriter, err error) bool {
 	switch {
-	case errors.Is(err, auth.ErrTemporarilyDisabledUser):
-		writeErrorCode(w, http.StatusForbidden, rdcloudLoginCodeAccountDisabled, auth.TemporarilyDisabledUserError)
+	case errors.Is(err, auth.ErrAccountSuspended):
+		writeErrorCode(w, http.StatusForbidden, rdcloudLoginCodeAccountDisabled, auth.AccountSuspendedError)
 	case errors.Is(err, ErrSignupProhibited):
 		writeErrorCode(w, http.StatusForbidden, rdcloudLoginCodeSignupProhibited, ErrSignupProhibited.Error())
 	case errors.Is(err, ErrEmailNotAllowed):
@@ -670,11 +670,6 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if auth.IsTemporarilyDisabledUserEmail(email) {
-		writeErrorCode(w, http.StatusForbidden, rdcloudLoginCodeAccountDisabled, auth.TemporarilyDisabledUserError)
-		return
-	}
-
 	user, isNew, err := h.findOrCreateUser(r.Context(), email)
 	if err != nil {
 		if writeRdcloudLoginActionableError(w, err) {
@@ -762,7 +757,7 @@ func (h *Handler) RdcloudLogin(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	tokenString, err := h.issueJWT(user)
+	tokenString, err := h.issueJWT(user, auth.SessionClientLogin)
 	if err != nil {
 		if writeRdcloudLoginActionableError(w, err) {
 			return

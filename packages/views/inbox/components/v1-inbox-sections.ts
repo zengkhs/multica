@@ -142,6 +142,7 @@ const V1_INBOX_ITEM_KIND: Record<InboxItemType, "ask" | "news"> = {
   quick_create_done: "news",
   project_owner_joined: "news",
   app_action_result: "news",
+  rdcloud_auth_expired: "ask",
 };
 
 const V1_APP_ACTION_INBOX_TYPES: ReadonlySet<InboxItemType> = new Set([

@@ -146,12 +146,13 @@ function DialogPopup({
                   size="icon-sm"
                 />
               }
-        >
-          <XIcon
-          />
-          <span className="sr-only">Close</span>
-        </DialogPrimitive.Close>
-      )}
+            >
+              <XIcon
+              />
+              <span className="sr-only">Close</span>
+            </DialogPrimitive.Close>
+          )}
+        </DialogPrimitive.Popup>
       </SafeAreaLayer>
     </DialogPortal>
   )
