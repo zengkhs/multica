@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -198,6 +199,12 @@ type WorkspaceSetRefreshNotifier interface {
 	NotifyWorkspacesChanged(userID string)
 }
 
+// LocalPRsChangedNotifier tells a user's daemons that their local-prs list for
+// a workspace may have gone from empty to non-empty (MUL-12420).
+type LocalPRsChangedNotifier interface {
+	NotifyLocalPRsChanged(userID, workspaceID string)
+}
+
 // DaemonPendingWorkNotifier pushes a runtime-scoped "heartbeat now" hint to the
 // daemon so a queued heartbeat-carried request (model discovery, capability
 // discovery, or local-skill import) is picked up immediately instead of on the
@@ -229,6 +236,7 @@ type RuntimeRecoveryNotifier interface {
 }
 
 type Handler struct {
+	browserPush            *browserPushConfig
 	InboxReads             *inboxread.Guard
 	InboxTrimmer           *inbox.Trimmer // nil leaves inboxes untrimmed
 	Queries                *db.Queries
@@ -239,6 +247,7 @@ type Handler struct {
 	DaemonHub              *daemonws.Hub
 	DaemonProfileRefresh   RuntimeProfileRefreshNotifier
 	DaemonWorkspaceRefresh WorkspaceSetRefreshNotifier
+	DaemonLocalPRs         LocalPRsChangedNotifier
 	DaemonRuntimeGone      RuntimeGoneNotifier
 	Bus                    *events.Bus
 	TaskService            *service.TaskService
@@ -505,6 +514,16 @@ type Handler struct {
 	// and server URL are configured; the login hook, reconciler and bootstrap
 	// routes are all nil-gated. Wired in cmd/server/router.go after New.
 	RuntimeHosts *RuntimeHostProvisioner
+	// TwoFactorSecretBox seals the authenticator secrets of accounts with
+	// two-step verification. Nil when MULTICA_TWO_FACTOR_SECRET_KEY is not
+	// configured: nobody can then set two-step verification up, so no secret
+	// is ever stored in the clear.
+	TwoFactorSecretBox *secretbox.Box
+	// Passkeys is the WebAuthn relying party passkeys are registered for and
+	// checked against. Nil when the app is not served from an address
+	// passkeys work on (HTTPS and a domain name): nobody can then add or use
+	// one, and two-step verification falls back to its other methods.
+	Passkeys *webauthn.WebAuthn
 	// AgentSecrets seals agent custom_env / custom_args / mcp_config and
 	// workspace MCP server configs at rest. Nil when no key is configured,
 	// which keeps plaintext storage (see internal/agentsecret). Wired in
@@ -548,10 +567,12 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 	}
 	var daemonProfileRefresh RuntimeProfileRefreshNotifier
 	var daemonWorkspaceRefresh WorkspaceSetRefreshNotifier
+	var daemonLocalPRs LocalPRsChangedNotifier
 	var daemonRuntimeGone RuntimeGoneNotifier
 	if daemonHub != nil {
 		daemonProfileRefresh = daemonHub
 		daemonWorkspaceRefresh = daemonHub
+		daemonLocalPRs = daemonHub
 		daemonRuntimeGone = daemonHub
 	}
 
@@ -585,10 +606,12 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 	}
 	taskSvc.Analytics = analyticsClient
 	taskSvc.SourceContextStorage = store
-	// Chat follow-up suggestions run through the same internal LLM layer that
-	// backs auto-titling. A deployment with no MULTICA_LLM_* configuration gets
-	// a disabled client, which turns the feature off rather than failing.
+	// Chat follow-up suggestions and Project chat rolling summaries run through
+	// the same internal LLM layer that backs auto-titling. A deployment with no
+	// MULTICA_LLM_* configuration gets a disabled client, which turns LLM
+	// assistance off rather than failing.
 	taskSvc.QuickActions = llmClient
+	taskSvc.RollingSummary = llmClient
 	h := &Handler{
 		Queries:                      queries,
 		ReadSelector:                 dbreader.NewPrimaryOnly(queries),
@@ -599,6 +622,7 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 		DaemonHub:                    daemonHub,
 		DaemonProfileRefresh:         daemonProfileRefresh,
 		DaemonWorkspaceRefresh:       daemonWorkspaceRefresh,
+		DaemonLocalPRs:               daemonLocalPRs,
 		DaemonRuntimeGone:            daemonRuntimeGone,
 		Bus:                          bus,
 		TaskService:                  taskSvc,
@@ -635,6 +659,7 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 	// Assigned after construction: the Handler that dispatches is itself built
 	// from this TaskService.
 	taskSvc.CommentTriggers = h
+	taskSvc.PublishCommentReceipts = h.publishCommentSupplementUpdate
 	h.WebhookDeliveryWorker = NewWebhookDeliveryWorker(h)
 	// The default passthrough scheduler reports sweeper-race recoveries so the
 	// daemon:register refresh fires even without the production batched wiring.
@@ -976,6 +1001,8 @@ func requestUserID(r *http.Request) string {
 // unit tests, which set the headers directly.
 //
 // Returns ("agent", agentID) on success, ("member", userID) otherwise.
+//
+//txconn:ignore only in-process callers and unit tests reach the queries; Auth strips both headers or has already resolved them
 func (h *Handler) resolveActor(r *http.Request, userID, workspaceID string) (actorType, actorID string) {
 	if r.Header.Get("X-Actor-Source") == "task_token" {
 		// Server-set header — the auth middleware stripped whatever the
@@ -1059,6 +1086,8 @@ func workspaceIDFromURL(r *http.Request, param string) string {
 
 // workspaceMember returns the member from middleware context, or falls back to a DB
 // lookup when the handler is called directly (e.g. in tests).
+//
+//txconn:ignore the routes that call this inside a transaction all run RequireWorkspaceMember
 func (h *Handler) workspaceMember(w http.ResponseWriter, r *http.Request, workspaceID string) (db.Member, bool) {
 	if m, ok := ctxMember(r.Context()); ok {
 		return m, true

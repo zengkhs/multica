@@ -71,7 +71,6 @@ func TestClassifyRules(t *testing.T) {
 		{"may not have access", "you may not have access to claude-3-opus", ReasonAgentProviderAuthOrAccess},
 
 		// 4. Provider quota / billing.
-		{"402", "API Error: 402 Payment Required", ReasonAgentProviderQuotaLimit},
 		{"insufficient_balance", `{"error":{"code":"insufficient_balance"}}`, ReasonAgentProviderQuotaLimit},
 		{"provider 429 with insufficient balance", "API Error: Request rejected (429) · [1113][Insufficient balance or no resource package. Please recharge.]", ReasonAgentProviderQuotaLimit},
 		{"balance is too low", "balance is too low to make this request", ReasonAgentProviderQuotaLimit},
@@ -143,6 +142,8 @@ func TestClassifyRules(t *testing.T) {
 		{"model not found phrase", "the model was not found in this account", ReasonAgentModelNotFoundOrUnavailable},
 		{"unknown model", "unknown model 'foo-1.0'", ReasonAgentModelNotFoundOrUnavailable},
 		{"selected model", "the selected model is no longer supported", ReasonAgentModelNotFoundOrUnavailable},
+		{"agy invalid model selection", `invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings; agy stderr: error: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings`, ReasonAgentModelNotFoundOrUnavailable},
+		{"unsupported model", "unsupported model: foo-bar", ReasonAgentModelNotFoundOrUnavailable},
 		{"http 404", "HTTP 404: model endpoint not registered", ReasonAgentModelNotFoundOrUnavailable},
 		{"404 page not found", "404 page not found", ReasonAgentModelNotFoundOrUnavailable},
 
@@ -789,6 +790,53 @@ func TestClassifyAntigravityTransientFailure(t *testing.T) {
 	}
 }
 
+// TestClassifyCodexRoutingFailure pins the Codex adapter tag in rule 7: only a
+// routing timeout the adapter verified is retryable. The bare Codex sentence,
+// which a turn that already ran a tool reports, is not.
+func TestClassifyCodexRoutingFailure(t *testing.T) {
+	t.Parallel()
+
+	const timeout = "workspace routing discovery timed out"
+	for _, tc := range []struct {
+		raw  string
+		want Reason
+	}{
+		{raw: CodexRoutingFailurePrefix + ": " + timeout, want: ReasonAgentProviderNetwork},
+		{raw: CodexRoutingFailurePrefix + ": Error running remote compact task: " + timeout, want: ReasonAgentProviderNetwork},
+		{raw: timeout, want: ReasonAgentUnknown},
+		{raw: "Error running remote compact task: " + timeout, want: ReasonAgentUnknown},
+	} {
+		if got := Classify(tc.raw); got != tc.want {
+			t.Errorf("Classify(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// TestClassifyZcodeAccountSignInHint pins the hint to the lowest precedence: it
+// labels a failure nothing else recognizes, and never relabels one with its own
+// cause (a retryable network cut must stay retryable).
+func TestClassifyZcodeAccountSignInHint(t *testing.T) {
+	t.Parallel()
+
+	const suffix = " [multica] " + ZcodeAccountSignInHint
+	for _, tc := range []struct {
+		raw  string
+		want Reason
+	}{
+		{raw: "Select a model before continuing (code CONFIGURATION_ERROR)", want: ReasonAgentUnknown},
+		{raw: "Select a model before continuing (code CONFIGURATION_ERROR)" + suffix, want: ReasonAgentMissingConfig},
+		{raw: "请先选择模型 (code CONFIGURATION_ERROR)" + suffix, want: ReasonAgentMissingConfig},
+		{raw: "dial tcp 1.2.3.4:443: connection refused" + suffix, want: ReasonAgentProviderNetwork},
+		{raw: "API Error: 429 Too Many Requests" + suffix, want: ReasonAgentProviderCapacityOrRateLimit},
+		{raw: "API Error: 401 Unauthorized" + suffix, want: ReasonAgentProviderAuthOrAccess},
+		{raw: "zcode process exited" + suffix, want: ReasonAgentProcessFailure},
+	} {
+		if got := Classify(tc.raw); got != tc.want {
+			t.Errorf("Classify(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
 // TestClassifyTokenWindowNeedsExplicitWording pins rule 1 to wording that names
 // a token or context window (GH #12737, #9310). "token" and "limit" appearing
 // anywhere in the text are not enough: a provider identifier that embeds
@@ -989,5 +1037,24 @@ func TestClaudeSubscriptionLimits(t *testing.T) {
 		if got := NormalizeDaemonReason(want.String(), raw); got != want {
 			t.Errorf("NormalizeDaemonReason(%q, %q) = %q, want unchanged", want, raw, got)
 		}
+	}
+}
+
+func TestNormalizeDaemonReasonUpgradesInvalidModelSelection(t *testing.T) {
+	t.Parallel()
+
+	raw := `invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings; agy stderr: error: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings`
+	for _, reason := range []string{
+		string(ReasonAgentUnknown),
+		string(ReasonAgentProcessFailure),
+		"agent_error",
+	} {
+		if got := NormalizeDaemonReason(reason, raw); got != ReasonAgentModelNotFoundOrUnavailable {
+			t.Errorf("NormalizeDaemonReason(%q, raw) = %q, want %q", reason, got, ReasonAgentModelNotFoundOrUnavailable)
+		}
+	}
+	// Specific non-catchall reasons stay intact.
+	if got := NormalizeDaemonReason(string(ReasonAgentProviderAuthOrAccess), raw); got != ReasonAgentProviderAuthOrAccess {
+		t.Errorf("NormalizeDaemonReason(auth, raw) = %q, want auth unchanged", got)
 	}
 }

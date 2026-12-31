@@ -11,8 +11,6 @@ import {
   FolderGit2,
   HardDrive,
   Keyboard,
-  KeyRound,
-  ListPlus,
   MessagesSquare,
   Mic,
   Palette,
@@ -102,7 +100,7 @@ export function useDesktopDeviceSettingsTabs(): DesktopDeviceSettingsTabMeta[] {
       {
         value: "daemon",
         label: t(($) => $.desktop.daemon.title),
-        icon: Server,
+        icon: Terminal,
       },
       {
         value: "storage",
@@ -146,20 +144,37 @@ export function useVisibleSettingsTabs({
   const desktopDeviceTabs = useDesktopDeviceSettingsTabs();
   const desktopShell = isDesktopShell();
 
-  const deviceTabs =
-    extraDeviceTabs !== undefined
-      ? extraDeviceTabs
-      : desktopShell
-        ? desktopDeviceTabs
-        : undefined;
-
   return useMemo(() => {
+    const hostDeviceTabs =
+      extraDeviceTabs !== undefined
+        ? extraDeviceTabs
+        : desktopShell
+          ? desktopDeviceTabs
+          : [];
     const entry = (
       value: string,
       label: string,
       icon: SettingsTabMeta["icon"],
       options: { wide?: boolean; adminOnly?: boolean } = {},
     ): SettingsTabMeta => ({ value, label, icon, ...options });
+
+    // Place local voice input alongside Desktop's other device-bound tabs
+    // (after Daemon when present, otherwise at the start of This device).
+    const deviceEntries: SettingsTabMeta[] = [];
+    const voiceEntry = voiceInputAvailable
+      ? entry("voice-input", t(($) => $.page.tabs.voice_input), Mic)
+      : null;
+    let voiceInserted = false;
+    for (const tab of hostDeviceTabs) {
+      deviceEntries.push(tab);
+      if (voiceEntry && tab.value === "daemon") {
+        deviceEntries.push(voiceEntry);
+        voiceInserted = true;
+      }
+    }
+    if (voiceEntry && !voiceInserted) {
+      deviceEntries.unshift(voiceEntry);
+    }
 
     const scopeGroups: SettingsScopeGroupMeta[] = [
       {
@@ -192,6 +207,7 @@ export function useVisibleSettingsTabs({
                 t(($) => $.page.tabs.external_model_api),
                 Cloud,
               ),
+              entry("access", t(($) => $.page.tabs.access), Plug),
             ],
           },
         ],
@@ -209,6 +225,7 @@ export function useVisibleSettingsTabs({
               }),
               entry("members", t(($) => $.page.tabs.members), Users, {
                 adminOnly: true,
+                wide: true,
               }),
               ...(secretScanning
                 ? [
@@ -221,7 +238,11 @@ export function useVisibleSettingsTabs({
                   ]
                 : []),
               ...(billingEnabled
-                ? [entry("billing", t(($) => $.page.tabs.billing), CreditCard)]
+                ? [
+                    entry("billing", t(($) => $.page.tabs.billing), CreditCard, {
+                      wide: true,
+                    }),
+                  ]
                 : []),
             ],
           },
@@ -232,12 +253,8 @@ export function useVisibleSettingsTabs({
               entry("workflows", t(($) => $.page.tabs.workflows), Workflow, {
                 wide: true,
               }),
-              entry("labels", t(($) => $.page.tabs.labels), Tags, {
+              entry("taxonomy", t(($) => $.page.tabs.taxonomy), Tags, {
                 wide: true,
-              }),
-              entry("properties", t(($) => $.page.tabs.properties), ListPlus, {
-                wide: true,
-                adminOnly: true,
               }),
               entry("quick-actions", t(($) => $.page.tabs.quick_actions), Zap, {
                 wide: true,
@@ -259,11 +276,6 @@ export function useVisibleSettingsTabs({
               entry("mcp", t(($) => $.page.tabs.mcp), Server, {
                 adminOnly: true,
               }),
-              entry(
-                "multica-mcp",
-                t(($) => $.page.tabs.multica_mcp),
-                Plug,
-              ),
               ...(pluginsEnabled
                 ? [
                     entry("plugins", t(($) => $.page.tabs.plugins), Blocks, {
@@ -275,12 +287,12 @@ export function useVisibleSettingsTabs({
           },
         ],
       },
-      ...(deviceTabs && deviceTabs.length > 0
+      ...(deviceEntries.length > 0
         ? [
             {
               key: "device" as const,
               label: t(($) => $.page.groups.device),
-              subgroups: [{ key: "device", entries: [...deviceTabs] }],
+              subgroups: [{ key: "device", entries: deviceEntries }],
             },
           ]
         : []),
@@ -309,7 +321,9 @@ export function useVisibleSettingsTabs({
     return { groups, tabs, tabByValue };
   }, [
     billingEnabled,
-    deviceTabs,
+    desktopDeviceTabs,
+    desktopShell,
+    extraDeviceTabs,
     isGuest,
     pluginsEnabled,
     secretScanning,

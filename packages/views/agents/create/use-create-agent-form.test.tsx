@@ -14,7 +14,7 @@ import {
   type StoredAgentDraft,
 } from "@multica/core/agents";
 import { EMPTY_SKILL_SUMMARY } from "@multica/core/api/schemas";
-import type { Agent, RuntimeDevice, SkillSummary } from "@multica/core/types";
+import type { AgentDetail, RuntimeDevice, SkillSummary } from "@multica/core/types";
 import { workspaceKeys } from "@multica/core/workspace/queries";
 import { useBuilderDraftSync } from "./use-builder-draft-sync";
 import { useCreateAgentForm } from "./use-create-agent-form";
@@ -165,7 +165,7 @@ describe("useCreateAgentForm skill reconciliation", () => {
   it("cleans a duplicate seeded after the catalog has loaded", () => {
     qc.setQueryData(workspaceKeys.skills(workspace.id), [skill]);
     const { result } = renderHook(() => useCreateAgentForm(), { wrapper: Wrapper });
-    const source: Agent = {
+    const source: AgentDetail = {
       id: "agent-1",
       workspace_id: "ws-1",
       runtime_id: "runtime-1",

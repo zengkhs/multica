@@ -2,17 +2,21 @@
 
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence } from "motion/react";
+import { toast } from "sonner";
 import { useQuery } from "@tanstack/react-query";
 import { chatQuickActionsPendingOptions } from "@multica/core/chat/queries";
-import { useRegenerateChatQuickActions } from "@multica/core/chat/mutations";
+import { useRegenerateChatQuickActions, useRetryChatWakeup } from "@multica/core/chat/mutations";
+import { useT } from "../../i18n";
 import { useQuickActionsPendingTimeout } from "@multica/core/chat/use-quick-actions-pending-timeout";
 import type { ChatMessage, Project } from "@multica/core/types";
 import type { MentionItem } from "../../editor/extensions/mention-suggestion";
 import { ImageReplyContext, ReplyComposer, useImageReply } from "../../editor/image-reply";
 import { ChatAppRequests } from "../../common/app-requests";
+import { useAppShell } from "../../layout/app-shell-context";
 import { AgentAccessRevokedBanner } from "./agent-access-revoked-banner";
 import { ArchivedAgentBanner } from "./archived-agent-banner";
 import { ChatInput } from "./chat-input";
+import { ChatQuoteContext, useChatQuote } from "./chat-quote";
 import {
   ChatMessageList,
   ChatMessageSkeleton,
@@ -37,6 +41,7 @@ import {
 } from "./use-chat-conversation";
 import { useChatFocusRedirect } from "./use-chat-focus-redirect";
 import { useQuickActionsFailureToast } from "./use-quick-actions-failure-toast";
+import { pendingFocusRequest } from "./use-chat-input-focus";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_PROMPTS: string[] = [];
@@ -98,14 +103,28 @@ export interface ChatConversationBodyProps {
   statusBannerSlotKey?: string;
   /** Additional focus nonce summed with `conversation.focusInputRequest`. */
   extraFocusRequest?: number;
+  /**
+   * The summed focus nonce the composer last handled, kept by the surface so
+   * a remounted composer doesn't replay it (see `useComposerFocusRequest`).
+   */
+  appliedFocusRequest?: number;
+  onFocusRequestApplied?: (request: number) => void;
+  /** Reports the draft the composer's editor holds (`null` once unmounted). */
+  onComposerDraftLoaded?: (draftKey: string | null) => void;
   /** Mounted inside a hidden overlay (turns off voice input while floating chat is closed). */
   inputHidden?: boolean;
   /** Show the right-edge turn outline minimap on wide containers with ≥3 turns (false for Floating Chat). */
   showMinimap?: boolean;
   /** Allow type-anywhere/paste-anywhere when focus is on document.body (true for full-page Chat, false for Space split). */
   allowBodyFocusRedirect?: boolean;
+  /** Optional surface-specific recovery actions for failed turns. */
+  onNewChat?: () => void;
+  freshContextMode?: "new_chat" | "project" | "in_place";
+  onRetryProjectCheckin?: () => void | Promise<unknown>;
   /** Optional surface-specific ChatInput affordances. */
   inputLeftAdornment?: ReactNode;
+  /** Why the composer is locked while no agent is chosen (defaults to "create an agent"). */
+  inputNoAgentPlaceholder?: string;
   inputContextItems?: MentionItem[];
   inputPageContext?: MentionItem | null;
   inputProjects?: Project[];
@@ -139,10 +158,17 @@ export function ChatConversationBody({
   beforeQueueSlot,
   statusBannerSlotKey = "chat-status-banner",
   extraFocusRequest = 0,
+  appliedFocusRequest = 0,
+  onFocusRequestApplied,
+  onComposerDraftLoaded,
   inputHidden = false,
   showMinimap = true,
   allowBodyFocusRedirect = false,
+  onNewChat,
+  freshContextMode,
+  onRetryProjectCheckin,
   inputLeftAdornment,
+  inputNoAgentPlaceholder,
   inputContextItems,
   inputPageContext,
   inputProjects,
@@ -166,7 +192,6 @@ export function ChatConversationBody({
     optimisticMessages = EMPTY_MESSAGES,
     showSkeleton = false,
     hasMessages = false,
-    firstItemIndex = 0,
     hasOlderMessages = false,
     isFetchingOlderMessages = false,
     fetchOlderMessages,
@@ -188,20 +213,42 @@ export function ChatConversationBody({
     nonce: number;
   } | null>(null);
 
+  const { t } = useT("chat");
   const { data: quickActionsPending = null } = useQuery(
     chatQuickActionsPendingOptions(sessionId ?? ""),
   );
   useQuickActionsPendingTimeout(sessionId, quickActionsPending);
   useQuickActionsFailureToast(sessionId);
   const regenerateQuickActions = useRegenerateChatQuickActions();
+  const retryChatWakeup = useRetryChatWakeup();
 
+  const handleRetryWakeup = useCallback(
+    async (wakeupId: string) => {
+      if (!sessionId) return;
+      try {
+        await retryChatWakeup.mutateAsync({ sessionId, wakeupId });
+      } catch {
+        toast.error(t(($) => $.wakeup.retry_failed));
+      }
+    },
+    [retryChatWakeup, sessionId, t],
+  );
+
+  const messagePages = unmountMessagesWhenInactive ? windowMessagesSource : messagePagesSource;
   const annotations = useChatAnnotationsFromPages({
     sessionId,
     agentName: agent?.name,
     enabled: canSend && isMessagesVisible,
-    messagePages: unmountMessagesWhenInactive
-      ? windowMessagesSource
-      : messagePagesSource,
+    messagePages,
+  });
+  const quote = useChatQuote({
+    enabled: useAppShell()?.workspaceV1 ?? false,
+    canQuote: canSend,
+    sessionId,
+    agentName: agent?.name,
+    messagePages,
+    revealRef: annotations.revealSourceRef,
+    inputRef: conversation.inputRef,
   });
 
   const imageReply = useImageReply();
@@ -266,8 +313,13 @@ export function ChatConversationBody({
   );
 
   const handleResendMessage = useCallback(
-    (content: string) => handleSend(content),
-    [handleSend],
+    (message: ChatMessage) =>
+      quote?.onQuote && message.quoted_message
+        ? handleSend(message.content, undefined, undefined, undefined, {
+            quotedMessage: message.quoted_message,
+          })
+        : handleSend(message.content),
+    [handleSend, quote?.onQuote],
   );
 
   useChatFocusRedirect({
@@ -323,7 +375,10 @@ export function ChatConversationBody({
     />
   );
 
-  const focusRequest = conversation.focusInputRequest + extraFocusRequest;
+  const focusRequest = pendingFocusRequest(
+    conversation.focusInputRequest + extraFocusRequest,
+    appliedFocusRequest,
+  );
 
   // Keep the same ChatMessageList instance mounted when a brand-new chat
   // (`null`) receives its newly created server sessionId while optimistic
@@ -345,6 +400,7 @@ export function ChatConversationBody({
   const messageListKey = stableListKeyRef.current.key;
 
   return (
+    <ChatQuoteContext value={quote}>
     <ImageReplyContext value={imageReplyValue}>
       <div ref={stageRef} className="relative flex min-h-0 flex-1 flex-col">
         {unmountMessagesWhenInactive ? (
@@ -373,6 +429,11 @@ export function ChatConversationBody({
                 kickoffStatusLabels={kickoffStatusLabels}
                 queue={inlineQueue}
                 onResendMessage={handleResendMessage}
+                agentId={agent?.id}
+                onNewChat={onNewChat}
+                freshContextMode={freshContextMode}
+                onRetryWakeup={sessionId ? handleRetryWakeup : undefined}
+                onRetryProjectCheckin={onRetryProjectCheckin}
                 sendScrollNonce={conversation.sendScrollNonce}
                 scrollHandleRef={scrollHandleRef}
                 showMinimap={showMinimap}
@@ -391,7 +452,6 @@ export function ChatConversationBody({
             messages={messages}
             pendingTask={pendingTask}
             availability={availability}
-            firstItemIndex={firstItemIndex}
             hasOlderMessages={hasOlderMessages}
             isFetchingOlderMessages={isFetchingOlderMessages}
             onLoadOlderMessages={() => void fetchOlderMessages?.()}
@@ -408,6 +468,11 @@ export function ChatConversationBody({
             statusPillLabelOverrides={isKickoffTurn ? kickoffStatusLabels : undefined}
             queue={inlineQueue}
             onResendMessage={handleResendMessage}
+            agentId={agent?.id}
+            onNewChat={onNewChat}
+            freshContextMode={freshContextMode}
+            onRetryWakeup={sessionId ? handleRetryWakeup : undefined}
+            onRetryProjectCheckin={onRetryProjectCheckin}
             sendScrollNonce={conversation.sendScrollNonce}
             scrollHandleRef={scrollHandleRef}
             showMinimap={showMinimap}
@@ -431,9 +496,16 @@ export function ChatConversationBody({
             optimisticClear
             promptHistory={promptHistory}
             onPageScroll={handlePageScroll}
-            onSend={async (...args) => {
+            onSend={async (content, attachmentIds, commitInput, attachments, options) => {
               const close = imageReply.dismiss.current;
-              const accepted = await handleSend(...args);
+              // Quoting while reading history stays put; at the live end it
+              // follows the reply like any other send.
+              const keepReadingPosition =
+                options?.keepReadingPosition && scrollHandleRef.current?.isAtLiveEnd() === false;
+              const accepted = await handleSend(content, attachmentIds, commitInput, attachments, {
+                ...options,
+                keepReadingPosition,
+              });
               if (accepted) close?.();
               return accepted;
             }}
@@ -453,6 +525,7 @@ export function ChatConversationBody({
             hasOrderedFollowUps={conversation.hasOrderedFollowUps}
             disabled={conversation.inputDisabled}
             noAgent={conversation.inputNoAgent}
+            noAgentPlaceholder={inputNoAgentPlaceholder}
             agentArchived={conversation.isAgentArchived}
             agentAccessRevoked={conversation.isAgentAccessRevoked}
             agentRuntimeRequired={conversation.isAgentRuntimeRequired}
@@ -467,12 +540,16 @@ export function ChatConversationBody({
             projectContextUnsupported={inputProjectContextUnsupported}
             isProjectUpdating={inputIsProjectUpdating}
             focusRequest={focusRequest}
+            onFocusRequestApplied={onFocusRequestApplied}
+            onDraftLoaded={onComposerDraftLoaded}
             draftKeyOverride={conversation.draftKeyOverride}
             editorKeyOverride={conversation.editorKeyOverride}
+            chatSessionId={sessionId}
             annotations={annotations}
           />
         </ReplyComposer>
       </div>
     </ImageReplyContext>
+    </ChatQuoteContext>
   );
 }

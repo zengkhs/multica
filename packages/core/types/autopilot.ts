@@ -1,3 +1,5 @@
+import type { CheckinQuietHours } from "./project";
+
 export type AutopilotStatus = "active" | "paused" | "archived";
 
 export type AutopilotExecutionMode = "create_issue" | "run_only";
@@ -24,6 +26,12 @@ export type AutopilotRunStatus =
 
 export type AutopilotRunSource = "schedule" | "manual" | "webhook" | "api";
 
+/** One enabled schedule of a listed autopilot. */
+export interface AutopilotSchedule {
+  cron_expression: string;
+  timezone: string;
+}
+
 export interface Autopilot {
   id: string;
   workspace_id: string;
@@ -37,6 +45,7 @@ export interface Autopilot {
   // pauses and older servers.
   pause_reason?: string | null;
   execution_mode: AutopilotExecutionMode;
+  quiet_hours?: CheckinQuietHours | null;
   issue_title_template: string | null;
   created_by_type: string;
   created_by_id: string;
@@ -50,6 +59,8 @@ export interface Autopilot {
   trigger_kinds?: string[];
   next_run_at?: string | null;
   last_run_status?: string | null;
+  /** Soonest next run first. A paused autopilot keeps its schedules. */
+  schedules?: AutopilotSchedule[];
   // List endpoint returns []; only the detail endpoint populates this.
   // Treat undefined as empty on older servers.
   subscribers?: AutopilotSubscriber[];
@@ -181,6 +192,7 @@ export interface CreateAutopilotRequest {
   assignee_type?: AutopilotAssigneeType;
   assignee_id: string;
   execution_mode: AutopilotExecutionMode;
+  quiet_hours?: CheckinQuietHours | null;
   issue_title_template?: string;
   subscribers?: AutopilotSubscriberInput[];
 }
@@ -195,6 +207,7 @@ export interface UpdateAutopilotRequest {
   assignee_id?: string;
   status?: AutopilotStatus;
   execution_mode?: AutopilotExecutionMode;
+  quiet_hours?: CheckinQuietHours | null;
   issue_title_template?: string | null;
   // When present, fully replaces the autopilot's subscriber template;
   // omit to leave it untouched.
